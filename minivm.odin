@@ -57,28 +57,16 @@ Intrinsic_Id :: enum i16 {
 }
 
 
-// TODO: this instruction set is still in progress. We don't really need the r variant for now.
-// I have some ideas how to pack multiple instructions together were this can be useful.
 Instruction :: struct #raw_union {
 	raw: u32,
-
-	// Variant 1: Packed struct (1 + 1 + 1 + 1 = 4 bytes)
-	r:   struct #packed {
-		op:           Op,
-		rd, rs1, rs2: u8,
-	},
-
-	// Variant 2: Packed struct (1 + 1 + 2 = 4 bytes)
 	i:   struct #packed {
 		op:  Op,
-		rd:  u8,
+		rd:  u8, // reserved
 		imm: i16,
 	},
-
-	// Variant 3: Bit-field (8 bits + 24 bits = 32 bits / 4 bytes)
 	j:   bit_field u32 {
-		op:     Op  | 8, // First 8 bits
-		offset: i32 | 24, // Next 24 bits (Odin handles sign extension automatically!)
+		op:     Op  | 8,
+		offset: i32 | 24,
 	},
 }
 
@@ -802,25 +790,25 @@ native_write :: proc(ctx: ^Native_Context, data: []byte) -> bool {
 }
 
 compile_halt :: proc() -> Instruction {
-	return Instruction{r = {op = .Halt}}
+	return Instruction{i = {op = .Halt}}
 }
 compile_lc :: proc(idx: i16) -> Instruction {
 	return Instruction{i = {op = .Load_Const, imm = idx}}
 }
 compile_neg :: proc() -> Instruction {
-	return Instruction{r = {op = .Neg}}
+	return Instruction{i = {op = .Neg}}
 }
 compile_add :: proc() -> Instruction {
-	return Instruction{r = {op = .Add}}
+	return Instruction{i = {op = .Add}}
 }
 compile_sub :: proc() -> Instruction {
-	return Instruction{r = {op = .Sub}}
+	return Instruction{i = {op = .Sub}}
 }
 compile_i2f :: proc() -> Instruction {
-	return Instruction{r = {op = .I2F}}
+	return Instruction{i = {op = .I2F}}
 }
 compile_f2i :: proc() -> Instruction {
-	return Instruction{r = {op = .F2I}}
+	return Instruction{i = {op = .F2I}}
 }
 compile_intrinsic :: proc(id: Intrinsic_Id) -> Instruction {
 	return Instruction{i = {op = .Intrinsic, imm = i16(id)}}
@@ -829,40 +817,40 @@ compile_new_array :: proc(n: i16) -> Instruction {
 	return Instruction{i = {op = .New_Array, imm = n}}
 }
 compile_array_get :: proc() -> Instruction {
-	return Instruction{r = {op = .Array_Get}}
+	return Instruction{i = {op = .Array_Get}}
 }
 compile_array_set :: proc() -> Instruction {
-	return Instruction{r = {op = .Array_Set}}
+	return Instruction{i = {op = .Array_Set}}
 }
 compile_new_object :: proc(n_pairs: i16) -> Instruction {
 	return Instruction{i = {op = .New_Object, imm = n_pairs}}
 }
 compile_get_field :: proc() -> Instruction {
-	return Instruction{r = {op = .Get_Field}}
+	return Instruction{i = {op = .Get_Field}}
 }
 compile_set_field :: proc() -> Instruction {
-	return Instruction{r = {op = .Set_Field}}
+	return Instruction{i = {op = .Set_Field}}
 }
 compile_bit_and :: proc() -> Instruction {
-	return Instruction{r = {op = .Bit_And}}
+	return Instruction{i = {op = .Bit_And}}
 }
 compile_bit_or :: proc() -> Instruction {
-	return Instruction{r = {op = .Bit_Or}}
+	return Instruction{i = {op = .Bit_Or}}
 }
 compile_bit_xor :: proc() -> Instruction {
-	return Instruction{r = {op = .Bit_Xor}}
+	return Instruction{i = {op = .Bit_Xor}}
 }
 compile_shl :: proc() -> Instruction {
-	return Instruction{r = {op = .Shl}}
+	return Instruction{i = {op = .Shl}}
 }
 compile_shr :: proc() -> Instruction {
-	return Instruction{r = {op = .Shr}}
+	return Instruction{i = {op = .Shr}}
 }
 compile_less :: proc() -> Instruction {
-	return Instruction{r = {op = .Less}}
+	return Instruction{i = {op = .Less}}
 }
 compile_eq :: proc() -> Instruction {
-	return Instruction{r = {op = .Eq}}
+	return Instruction{i = {op = .Eq}}
 }
 compile_ifg :: proc(offset: i32) -> Instruction {
 	return {j = {op = Op.If_False_Goto, offset = offset}}
