@@ -1,11 +1,9 @@
 package minivm
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:mem"
-import "core:testing"
 
 I64_MAX :: 1 << 63 - 1
 I64_MIN :: -1 << 63
@@ -14,6 +12,13 @@ F2I_MAX :: 9223372036854775808.0 // 2^63, exact in f64; i64 range is [F2I_MIN, F
 VM_CONST_POOL_MAX_SIZE :: 512
 VM_OPERAND_STACK_MAX_SIZE :: 128
 VM_CALL_STACK_MAX_SIZE :: 1024
+NATIVE_CALL_ARENA_MAX :: 64 * mem.Kilobyte
+OBJECT_INITIAL_BUCKETS :: 8
+COMPOSITE_CLONE_MAX_DEPTH :: 32
+DEFAULT_VM_MEM_MAX :: 1 * mem.Megabyte
+DEFAULT_VM_STDOUT_MAX :: 64 * mem.Kilobyte
+DEFAULT_VM_CPU_MAX :: 1_000_000
+
 
 Op :: enum u8 {
 	Halt,
@@ -125,12 +130,6 @@ Mini_Vm_Array :: struct {
 	data:      []Value,
 }
 
-OBJECT_INITIAL_BUCKETS :: 8
-// Shared depth budget for Object and Array recursive clone/traversal, so
-// a mixed graph (array of objects of arrays...) is bounded once, not
-// double-budgeted per composite type. Also what stops a cyclic value
-// (obj.self = obj, arr[0] = arr) from overflowing the host's call stack.
-COMPOSITE_CLONE_MAX_DEPTH :: 32
 
 // FNV-1a.
 mini_vm_string_hash :: proc(s: ^Mini_Vm_String) -> u64 {
@@ -145,7 +144,6 @@ mini_vm_string_hash :: proc(s: ^Mini_Vm_String) -> u64 {
 	return h
 }
 
-NATIVE_CALL_ARENA_MAX :: 64 * mem.Kilobyte
 
 Limited_Writer :: struct {
 	target:  io.Stream,
@@ -281,10 +279,6 @@ Mini_Vm_Config :: struct {
 	stdout_max:      u32,
 	// we could potentialy limit stack size here too, but leave it for now.
 }
-
-DEFAULT_VM_MEM_MAX :: 1 * mem.Megabyte
-DEFAULT_VM_STDOUT_MAX :: 64 * mem.Kilobyte
-DEFAULT_VM_CPU_MAX :: 1_000_000
 
 vm_init :: proc(
 	v: ^Mini_Vm,
