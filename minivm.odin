@@ -52,6 +52,7 @@ Op :: enum u8 {
 	Bit_Xor,
 	Shl,
 	Shr,
+	Invalid,
 }
 
 Intrinsic_Id :: enum i16 {
@@ -1699,4 +1700,22 @@ calc_offset_jump :: proc(target, start: int) -> i32 {
 	// the -1 is here because v.ip is moved by one after we fetch
 	// if false goto instruction, we need to correct that
 	return i32(target - start - 1)
+}
+
+// Rejects bytecode that is invalid.
+// Guarantees that whatever valid runs is safe.
+bytecode_verify :: proc(bc: []Instruction) -> bool {
+	for instr, ip in bc {
+		if u8(instr.i.op) >= u8(Op.Invalid) do return false
+
+		if instr.j.op == .If_False_Goto || instr.j.op == .Goto {
+			simulated_target := (ip + 1) + int(instr.j.offset)
+
+			if simulated_target < 0 || simulated_target >= len(bc) {
+				return false
+			}
+		}
+	}
+
+	return true
 }

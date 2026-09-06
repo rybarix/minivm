@@ -1890,3 +1890,12 @@ set_field_type_mismatch_test :: proc(t: ^testing.T) {
 	testing.expect(t, mvm.halted)
 	testing.expect(t, mvm.error == .Runtime_Error)
 }
+
+@(test)
+bytecode_verify_test :: proc(t: ^testing.T) {
+	bytecode_1: []Instruction = {compile_lc(0), compile_lc(1), compile_goto(1000)}
+	bytecode_2: []Instruction = {compile_lc(0), compile_lc(1), compile_ifg(1000)}
+	ok_1 := bytecode_verify(bytecode_1)
+	ok_2 := bytecode_verify(bytecode_2)
+	testing.expect(t, !ok_1 && !ok_2)
+}
