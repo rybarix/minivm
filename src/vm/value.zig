@@ -41,12 +41,35 @@ pub const HashMap = std.HashMap(
 pub const Array = std.ArrayList(Value);
 
 pub const Value = union(enum) {
+    nil: void,
     integer: i64,
     float: f64,
     boolean: bool,
     string: String,
     hashmap: *HashMap,
     array: *Array,
+
+    pub fn nilValue() Value {
+        return .{ .nil = {} };
+    }
+
+    pub fn equal(self: Value, rhs: Value) bool {
+        return switch (self) {
+            .integer => |a| switch (rhs) {
+                .integer => |b| a == b,
+                else => false,
+            },
+            .float => |a| switch (rhs) {
+                .float => |b| a == b,
+                else => false,
+            },
+            .boolean => |a| switch (rhs) {
+                .boolean => |b| a == b,
+                else => false,
+            },
+            else => false,
+        };
+    }
 };
 
 fn integerValue(raw: i64) Value {

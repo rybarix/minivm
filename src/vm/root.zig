@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const Value = @import("./value.zig").Value;
+
 const Opcode = enum(u8) {
     halt = 0x0,
     nop = 0x1,
@@ -17,13 +19,317 @@ const Instruction = packed union {
     },
 };
 
-const Program = struct {
+pub const Program = struct {
     code: []const Instruction = &.{},
 };
 
-pub const Vm = struct {
-    program: Program = .{},
+const FnProto = struct {
+    arity: u8,
+    return_count: u8,
 };
+
+pub const FrameError = error{
+    FrameOverflow,
+    FrameUnderflow,
+    StackOverflow,
+    StackUnderflow,
+    InvalidFrameLayout,
+    InvalidInstructionPointer,
+};
+pub const Frame = struct {
+    base: u32,
+    return_ip: u32,
+};
+
+// when creating the stack:
+// const operand_base = base + local_count;
+// var operands = OperandStack{
+//     .frame = f,
+//     .storage = vm.stack[operand_base..frame_end],
+// };
+//
+//
+pub fn initOperandStack(frame: *Frame, vm_stack: []Value, operand_base: usize, frame_end: usize) OperandStack {
+    return .{
+        .frame = frame,
+        .storage = vm_stack[operand_base..frame_end],
+    };
+}
+
+pub const OperandStack = struct {
+    sp: usize,
+    storage: []Value,
+
+    pub fn push(self: *OperandStack, value: Value) !void {
+        if (self.sp >= self.storage.len) return error.StackOverflow;
+
+        self.storage[self.sp] = value;
+        self.sp += 1;
+    }
+
+    pub fn pop(self: *OperandStack) !Value {
+        if (self.sp == 0) return error.StackUnderflow;
+
+        self.sp -= 1;
+        return self.storage[self.sp];
+    }
+
+    pub fn peek(self: *const OperandStack) !Value {
+        if (self.sp == 0) return error.StackUnderflow;
+
+        return self.storage[self.sp - 1];
+    }
+
+    pub fn count(self: *const OperandStack) usize {
+        return self.sp;
+    }
+
+    pub fn isEmpty(self: *const OperandStack) bool {
+        return self.sp == 0;
+    }
+};
+
+// operations
+const BinaryOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    bin_and,
+    bin_or,
+};
+
+fn executeBinary(
+    stack: *OperandStack,
+    comptime op: BinaryOp,
+) !void {
+    const rhs = try stack.pop();
+    const lhs = try stack.pop();
+
+    const result: Value = switch (lhs) {
+        .integer => |a| switch (rhs) {
+            .integer => |b| .{
+                .integer = switch (op) {
+                    .add => a + b,
+                    .sub => a - b,
+                    .mul => a * b,
+                    .div => @divTrunc(a, b),
+                    .bin_and => a & b,
+                    .bin_or => a | b,
+                },
+            },
+            else => return error.TypeMismatch,
+        },
+        .float => |a| switch (rhs) {
+            .float => |b| .{
+                .float = switch (op) {
+                    .add => a + b,
+                    .sub => a - b,
+                    .mul => a * b,
+                    .div => a / b,
+                    .bin_and,
+                    .bin_or,
+                    => return error.UnsupportedOperation,
+                },
+            },
+            else => return error.TypeMismatch,
+        },
+        else => return error.TypeMismatch,
+    };
+
+    try stack.push(result);
+}
+
+test "operand stack ALU" {
+    const t = std.testing;
+
+    const TestCase = struct {
+        op: BinaryOp,
+        lhs: i64,
+        rhs: i64,
+        expected: i64,
+    };
+
+    const cases = [_]TestCase{
+        .{ .op = .add, .lhs = 10, .rhs = 20, .expected = 30 },
+        .{ .op = .sub, .lhs = 10, .rhs = 20, .expected = -10 },
+        .{ .op = .mul, .lhs = 10, .rhs = 20, .expected = 200 },
+        .{ .op = .div, .lhs = 20, .rhs = 10, .expected = 2 },
+    };
+
+    var storage: [2]Value = undefined;
+
+    var stack = OperandStack{
+        .sp = 0,
+        .storage = &storage,
+    };
+
+    inline for (cases) |case| {
+        try stack.push(.{ .integer = case.lhs });
+        try stack.push(.{ .integer = case.rhs });
+
+        const op = case.op;
+        try executeBinary(&stack, op);
+
+        const result = try stack.pop();
+
+        try t.expect(result.equal(.{ .integer = case.expected }));
+        try t.expectEqual(@as(usize, 0), 0);
+    }
+}
+
+test "operand stack boundaries" {
+    const t = std.testing;
+
+    // Test all boundaries if we're good
+    var storage: [2]Value = undefined;
+
+    var stack = OperandStack{
+        .sp = 0,
+        .storage = &storage,
+    };
+
+    // Initially empty.
+    try t.expect(stack.isEmpty());
+    try t.expectEqual(@as(usize, 0), stack.count());
+
+    // Cannot pop or peek an empty stack.
+    try t.expectError(error.StackUnderflow, stack.pop());
+    try t.expectError(error.StackUnderflow, stack.peek());
+
+    // Fill to capacity.
+    try stack.push(Value.nilValue());
+    try stack.push(Value.nilValue());
+
+    try t.expectEqual(@as(usize, 2), stack.count());
+
+    // Cannot exceed capacity.
+    try t.expectError(
+        error.StackOverflow,
+        stack.push(Value.nilValue()),
+    );
+
+    // Pop everything.
+    _ = try stack.pop();
+    _ = try stack.pop();
+
+    try t.expect(stack.isEmpty());
+
+    // Cannot pop again.
+    try t.expectError(error.StackUnderflow, stack.pop());
+}
+
+// goto (jmp)
+pub const VmTrapError = error{
+    IllegalJump,
+};
+
+pub const Vm = struct {
+    ip: usize = 0,
+    program: Program = .{},
+
+    stack: []Value,
+    sp: usize = 0,
+    frames: []Frame,
+    fp: usize = 0,
+    // current_operand_stack: OperandStack,
+    current_operands: OperandStack = .{ .sp = 0, .storage = &.{} }, // live state
+
+    fn currentFrame(self: *Vm) *Frame {
+        return &self.frames[self.fp - 1];
+    }
+    fn parentFrame(self: *Vm) *Frame {
+        return &self.frames[self.fp - 2];
+    }
+    fn operandStack(self: *Vm) *OperandStack {
+        return &self.current_operands;
+    }
+};
+
+fn pushFrame(
+    vm: *Vm,
+    locals_count: u16,
+    max_operands: u16,
+    arg_count: u16,
+    return_ip: u32,
+) FrameError!void {
+    if (vm.fp >= vm.frames.len) return error.FrameOverflow;
+    if (locals_count < arg_count) return error.InvalidFrameLayout;
+    if (vm.sp < arg_count) return error.StackUnderflow;
+    if (vm.sp > vm.stack.len) return error.StackOverflow;
+
+    const base = vm.sp - arg_count;
+    const needed = @as(usize, locals_count) + @as(usize, max_operands);
+
+    if (vm.stack.len - base < needed) return error.StackOverflow;
+
+    const base_u32 = std.math.cast(u32, base) orelse return error.StackOverflow;
+
+    vm.frames[vm.fp] = Frame{
+        .base = base_u32,
+        .return_ip = return_ip,
+    };
+
+    vm.fp += 1;
+    vm.sp = base + locals_count;
+}
+
+fn popFrameValue(vm: *Vm) FrameError!void {
+    if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
+
+    const popped = vm.frames[vm.fp - 1];
+    const base: usize = popped.base;
+
+    if (vm.sp <= base) return error.StackUnderflow;
+    if (vm.sp > vm.stack.len) return error.StackOverflow;
+
+    const returning_value = vm.stack[vm.sp - 1];
+    vm.stack[base] = returning_value;
+    vm.sp = base + 1;
+    vm.ip = popped.return_ip;
+    vm.fp -= 1;
+}
+
+fn popFrameVoid(vm: *Vm) FrameError!void {
+    if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
+
+    const popped = vm.frames[vm.fp - 1];
+    const base: usize = popped.base;
+
+    if (vm.sp < base) return error.StackUnderflow;
+    if (base > vm.stack.len) return error.StackOverflow;
+
+    vm.sp = base;
+    vm.ip = popped.return_ip;
+    vm.fp -= 1;
+}
+
+test "raw frames" {
+    const t = @import("std").testing;
+
+    var stack: [256]Value = undefined;
+    var frames: [32]Frame = undefined;
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    // Basically a main function
+    stack[0] = Value{ .integer = 10 }; // Local 0
+    try pushFrame(vm, 1, 3, 0, 0);
+    stack[1] = Value{ .integer = 20 }; // Stack 0
+    stack[2] = Value{ .integer = 30 }; // Stack 1
+    vm.sp += 2;
+    try t.expectEqual(3, vm.sp);
+    try pushFrame(vm, 3, 3, 2, 0); // add(a,b) -> a+b
+    try t.expectEqual(4, vm.sp);
+    // call add
+    var ops: OperandStack = .{
+        .sp = 2,
+        .storage = stack[1..3],
+    };
+    try executeBinary(&ops, .add);
+    const result = ops.storage[0];
+    try t.expect(result.equal(Value{ .integer = 50 }));
+}
 
 pub fn create() ?*Vm {
     const allocator = std.heap.page_allocator;
@@ -34,4 +340,49 @@ pub fn create() ?*Vm {
 
 pub fn destroy(vm: *Vm) void {
     std.heap.page_allocator.destroy(vm);
+}
+
+pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
+    const allocator = std.heap.page_allocator;
+    const vm = try allocator.create(Vm);
+    vm.* = .{
+        .stack = stack,
+        .frames = frames,
+    };
+    return vm;
+}
+
+pub fn destroyTestVm(vm: *Vm) void {
+    std.heap.page_allocator.destroy(vm);
+}
+
+// module for jumps
+// if not false goto (conditional jmp)
+
+pub fn handleJump(vm: *Vm, relative_offset: i16) VmTrapError!void {
+    const code_len = vm.program.code.len;
+
+    if (vm.ip > code_len) {
+        return error.IllegalJump;
+    }
+
+    const target: usize = if (relative_offset < 0) b: {
+        const offset: usize = @intCast(-@as(i32, relative_offset));
+
+        if (offset > vm.ip) {
+            return error.IllegalJump;
+        }
+
+        break :b vm.ip - offset;
+    } else b: {
+        const offset: usize = @intCast(relative_offset);
+
+        if (offset > code_len - vm.ip) {
+            return error.IllegalJump;
+        }
+
+        break :b vm.ip + offset;
+    };
+
+    vm.ip = target;
 }
