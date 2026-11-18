@@ -3,10 +3,16 @@ const Value = @import("./value.zig").Value;
 const Opcode = enum(u8) {
     halt = 0x0,
     nop = 0x1,
+    add = 0x2,
+    sub = 0x3,
 };
 
 const Instruction = packed union {
     raw: u32,
+    simple: packed struct(u32) {
+        op: Opcode,
+        _pad: u24 = 0,
+    },
     unsig: packed struct(u32) {
         op: Opcode,
         imm: u24,
@@ -223,6 +229,9 @@ test "operand stack boundaries" {
 // goto (jmp)
 pub const VmTrapError = error{
     IllegalJump,
+    IllegalIp,
+    IllegalFrameState,
+    ArithmeticError,
 };
 
 pub const Vm = struct {
@@ -232,6 +241,14 @@ pub const Vm = struct {
     sp: usize = 0,
     frames: []Frame,
     fp: usize = 0,
+
+    halted: bool = false,
+
+    fn currentFrame(vm: *Vm) FrameError!*Frame {
+        if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
+        const frame = vm.frames[vm.fp - 1];
+        return frame;
+    }
 
     fn pushFrame(
         vm: *Vm,
@@ -292,7 +309,80 @@ pub const Vm = struct {
         vm.ip = popped.return_ip;
         vm.fp -= 1;
     }
+
+    fn fetch(vm: *Vm) VmTrapError!Instruction {
+        if (vm.ip >= vm.program.code.len) return VmTrapError.IllegalIp;
+        return vm.program.code[vm.ip];
+    }
+
+    fn handleNop(_: *Vm) void {}
+    fn handleHalt(vm: *Vm) void {
+        vm.halted = true;
+    }
+    fn handleAdd(vm: *Vm) VmTrapError!void {
+        var ops = OperandStack{
+            .sp = vm.sp,
+            .storage = vm.stack,
+        };
+        executeBinary(&ops, .add) catch return VmTrapError.ArithmeticError;
+        vm.sp = ops.sp;
+    }
+    fn handleSub(vm: *Vm) VmTrapError!void {
+        var ops = OperandStack{
+            .sp = vm.sp,
+            .storage = vm.stack,
+        };
+        executeBinary(&ops, .sub) catch return VmTrapError.ArithmeticError;
+        vm.sp = ops.sp;
+    }
+
+    pub fn single(vm: *Vm) VmTrapError!void {
+        // Fetch & Decode
+        const instr = try vm.fetch();
+        const opcode: Opcode = instr.sig.op;
+
+        // Execute
+        switch (opcode) {
+            .halt => return vm.handleHalt(),
+            .nop => return vm.handleNop(),
+            .add => return try vm.handleAdd(),
+            .sub => return try vm.handleSub(),
+        }
+    }
 };
+
+test "vm opcodes" {
+    const t = @import("std").testing;
+    const TestCase = struct {
+        op: Opcode,
+        expected: i64,
+    };
+
+    const cases = [_]TestCase{
+        .{ .op = .add, .expected = 30 },
+        .{ .op = .sub, .expected = -10 },
+    };
+
+    for (cases) |case| {
+        var stack: [256]Value = undefined;
+        var frames: [32]Frame = undefined;
+
+        const vm: *Vm = try createTestVm(&stack, &frames);
+        defer destroyTestVm(vm);
+
+        stack[0] = .{ .integer = 10 };
+        stack[1] = .{ .integer = 20 };
+        vm.sp = 2;
+
+        const add: Instruction = .{ .simple = .{ .op = case.op } };
+
+        vm.program = .{ .code = &.{add} };
+        try vm.single();
+
+        try t.expectEqual(case.expected, stack[0].integer);
+        try t.expectEqual(1, vm.sp);
+    }
+}
 
 test "raw frames" {
     const t = @import("std").testing;
