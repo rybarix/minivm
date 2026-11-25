@@ -5,6 +5,14 @@ const Opcode = enum(u8) {
     nop = 0x1,
     add = 0x2,
     sub = 0x3,
+    mul = 0x4, // not implemented
+    div = 0x5, // not implemented
+    mod = 0x6,
+    badd = 0x7,
+    bor = 0x8,
+    bxor = 0x9,
+    goto = 0x9,
+    if_false_goto = 0xa,
 };
 
 const Instruction = packed union {
@@ -312,7 +320,9 @@ pub const Vm = struct {
 
     fn fetch(vm: *Vm) VmTrapError!Instruction {
         if (vm.ip >= vm.program.code.len) return VmTrapError.IllegalIp;
-        return vm.program.code[vm.ip];
+        const instr = vm.program.code[vm.ip];
+        vm.ip += 1;
+        return instr;
     }
 
     fn handleNop(_: *Vm) void {}
@@ -335,6 +345,34 @@ pub const Vm = struct {
         executeBinary(&ops, .sub) catch return VmTrapError.ArithmeticError;
         vm.sp = ops.sp;
     }
+    fn handleGotoBounds(endi: u32, ip: u32, offset: i24) VmTrapError!u32 {
+        if (ip > endi) return VmTrapError.IllegalJump;
+
+        if (offset >= 0) {
+            const forward: u32 = @intCast(offset);
+            if (forward > endi - ip) return VmTrapError.IllegalJump;
+
+            return ip + forward;
+        }
+
+        const backward: u32 = @intCast(-@as(i25, offset));
+        if (backward > ip) return VmTrapError.IllegalJump;
+
+        return ip - backward;
+    }
+    fn handleGoto(vm: *Vm, offset: i24) VmTrapError!void {
+        const new_ip = try Vm.handleGotoBounds(
+            vm.program.code.len,
+            vm.ip,
+            offset,
+        );
+
+        vm.ip = @intCast(new_ip);
+    }
+
+    fn handleIfFalseGoto(_: *Vm) VmTrapError!void {
+        unreachable;
+    }
 
     pub fn single(vm: *Vm) VmTrapError!void {
         // Fetch & Decode
@@ -347,10 +385,66 @@ pub const Vm = struct {
             .nop => return vm.handleNop(),
             .add => return try vm.handleAdd(),
             .sub => return try vm.handleSub(),
+            .goto => return try vm.handeGoto(instr),
+            .if_false_goto => try vm.handleIfFalseGoto(),
         }
     }
 };
 
+test "handleGotoBounds" {
+    const t = @import("std").testing;
+    const TestCase = struct { expecterr: bool, expected: u32, endi: u32, ip: u32, offset: i24 };
+    const cases = [_]TestCase{
+        .{
+            .expecterr = false,
+            .expected = 7,
+            .endi = 7,
+            .ip = 3,
+            .offset = 4,
+        },
+        .{
+            .expecterr = true,
+            .expected = 0,
+            .endi = 0xFFFFFFFF,
+            .ip = 0xFFFFFFFE,
+            .offset = 2,
+        },
+        .{
+            .expecterr = true,
+            .expected = 0,
+            .endi = 1,
+            .ip = 0,
+            .offset = -1,
+        },
+        .{
+            .expecterr = true,
+            .expected = 0,
+            .endi = 10,
+            .ip = 11,
+            .offset = 1,
+        },
+        .{
+            .expecterr = false,
+            .expected = 0x80000000,
+            .endi = 0xFFFFFFFF,
+            .ip = 0x80000000,
+            .offset = 0,
+        },
+    };
+
+    for (cases) |case| {
+        const actual = Vm.handleGotoBounds(case.endi, case.ip, case.offset);
+
+        if (case.expecterr) {
+            try t.expectError(VmTrapError.IllegalJump, actual);
+        } else {
+            try t.expectEqual(
+                case.expected,
+                actual catch unreachable,
+            );
+        }
+    }
+}
 test "vm opcodes" {
     const t = @import("std").testing;
     const TestCase = struct {
@@ -382,6 +476,33 @@ test "vm opcodes" {
         try t.expectEqual(case.expected, stack[0].integer);
         try t.expectEqual(1, vm.sp);
     }
+}
+
+test "vm goto" {
+    const t = @import("std").testing;
+    var stack: [32]Value = undefined;
+    var frames: [8]Frame = undefined;
+
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    const i: Instruction = .{ .simple = .{ .op = Opcode.add } };
+
+    const inst: Instruction = .{ .sig = .{ .op = Opcode.goto, .imm = 0 } }; // the jump calculation needs to be revisted.
+
+    // Jumping:
+    //
+    //
+    //                v.ip(during fetch)
+    // | add | push | goto | noop | noop | add
+    //                        ^ v.ip (during jump)
+    //  so jumping 0 does nothing and execution continues normally
+
+    vm.ip = 4;
+    vm.program = .{ .code = &.{ i, i, i, i, inst, i, i, i, i } };
+    try vm.single(); // execute goto.
+    try t.expectEqual(5, vm.ip); // we jump 0 forward
+
 }
 
 test "raw frames" {
