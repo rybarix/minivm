@@ -51,15 +51,6 @@ pub const Frame = struct {
     operand_end: u32,
 };
 
-const FrameError = error{
-    FrameOverflow,
-    FrameUnderflow,
-    StackOverflow,
-    StackUnderflow,
-    InvalidFrameLayout,
-    InvalidInstructionPointer,
-};
-
 const OperandStack = struct {
     sp: usize,
     storage: []Value,
@@ -248,6 +239,9 @@ pub const VmTrapError = error{
     ArithmeticError,
     StackOverflow,
     StackUnderflow,
+    FrameOverflow,
+    FrameUnderflow,
+    InvalidFrameLayout,
     TypeMismatch,
     /// The VM already trapped. Traps are terminal; nothing runs after one.
     Trapped,
@@ -265,34 +259,28 @@ pub const Vm = struct {
     /// Set on the first trap. Once set, the VM refuses to execute.
     trapped: bool = false,
 
-    fn currentFrame(vm: *Vm) FrameError!*Frame {
-        if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
-        const frame = vm.frames[vm.fp - 1];
-        return frame;
-    }
-
     fn pushFrame(
         vm: *Vm,
         locals_count: u16,
         max_operands: u16,
         arg_count: u16,
         return_ip: u32,
-    ) FrameError!void {
+    ) VmTrapError!void {
         const stdMathCast = @import("std").math.cast;
 
-        if (vm.fp >= vm.frames.len) return error.FrameOverflow;
-        if (locals_count < arg_count) return error.InvalidFrameLayout;
-        if (vm.sp < arg_count) return error.StackUnderflow;
-        if (vm.sp > vm.stack.len) return error.StackOverflow;
+        if (vm.fp >= vm.frames.len) return VmTrapError.FrameOverflow;
+        if (locals_count < arg_count) return VmTrapError.InvalidFrameLayout;
+        if (vm.sp < arg_count) return VmTrapError.StackUnderflow;
+        if (vm.sp > vm.stack.len) return VmTrapError.StackOverflow;
 
         const base = vm.sp - arg_count;
         const needed = @as(usize, locals_count) + @as(usize, max_operands);
 
-        if (vm.stack.len - base < needed) return error.StackOverflow;
+        if (vm.stack.len - base < needed) return VmTrapError.StackOverflow;
 
-        const base_u32 = stdMathCast(u32, base) orelse return error.StackOverflow;
-        const operand_base = stdMathCast(u32, base + locals_count) orelse return error.StackOverflow;
-        const operand_end = stdMathCast(u32, base + needed) orelse return error.StackOverflow;
+        const base_u32 = stdMathCast(u32, base) orelse return VmTrapError.StackOverflow;
+        const operand_base = stdMathCast(u32, base + locals_count) orelse return VmTrapError.StackOverflow;
+        const operand_end = stdMathCast(u32, base + needed) orelse return VmTrapError.StackOverflow;
 
         vm.frames[vm.fp] = Frame{
             .base = base_u32,
@@ -308,14 +296,14 @@ pub const Vm = struct {
         vm.sp = base + locals_count;
     }
 
-    fn popFrameValue(vm: *Vm) FrameError!void {
-        if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
+    fn popFrameValue(vm: *Vm) VmTrapError!void {
+        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
 
         const popped = vm.frames[vm.fp - 1];
         const base: usize = popped.base;
 
-        if (vm.sp <= base) return error.StackUnderflow;
-        if (vm.sp > vm.stack.len) return error.StackOverflow;
+        if (vm.sp <= base) return VmTrapError.StackUnderflow;
+        if (vm.sp > vm.stack.len) return VmTrapError.StackOverflow;
 
         const returning_value = vm.stack[vm.sp - 1];
         vm.stack[base] = returning_value;
@@ -324,14 +312,14 @@ pub const Vm = struct {
         vm.fp -= 1;
     }
 
-    fn popFrameVoid(vm: *Vm) FrameError!void {
-        if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
+    fn popFrameVoid(vm: *Vm) VmTrapError!void {
+        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
 
         const popped = vm.frames[vm.fp - 1];
         const base: usize = popped.base;
 
-        if (vm.sp < base) return error.StackUnderflow;
-        if (base > vm.stack.len) return error.StackOverflow;
+        if (vm.sp < base) return VmTrapError.StackUnderflow;
+        if (base > vm.stack.len) return VmTrapError.StackOverflow;
 
         vm.sp = base;
         vm.ip = popped.return_ip;
