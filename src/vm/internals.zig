@@ -11,11 +11,11 @@ const Opcode = enum(u8) {
     badd = 0x7,
     bor = 0x8,
     bxor = 0x9,
-    goto = 0x9,
-    if_false_goto = 0xa,
+    goto = 0xa,
+    if_false_goto = 0xb,
 };
 
-const Instruction = packed union {
+pub const Instruction = packed union {
     raw: u32,
     simple: packed struct(u32) {
         op: Opcode,
@@ -236,10 +236,13 @@ test "operand stack boundaries" {
 
 // goto (jmp)
 pub const VmTrapError = error{
+    IllegalInstruction,
     IllegalJump,
     IllegalIp,
     IllegalFrameState,
     ArithmeticError,
+    StackUnderflow,
+    TypeMismatch,
 };
 
 pub const Vm = struct {
@@ -361,17 +364,26 @@ pub const Vm = struct {
         return ip - backward;
     }
     fn handleGoto(vm: *Vm, offset: i24) VmTrapError!void {
-        const new_ip = try Vm.handleGotoBounds(
-            vm.program.code.len,
-            vm.ip,
-            offset,
-        );
+        const code_len = @import("std").math.cast(u32, vm.program.code.len) orelse
+            return VmTrapError.IllegalIp;
 
-        vm.ip = @intCast(new_ip);
+        vm.ip = try Vm.handleGotoBounds(code_len, vm.ip, offset);
     }
 
-    fn handleIfFalseGoto(_: *Vm) VmTrapError!void {
-        unreachable;
+    /// Pops the condition. Jumps only on `false`, falls through on `true`.
+    /// Any non-boolean condition traps.
+    fn handleIfFalseGoto(vm: *Vm, offset: i24) VmTrapError!void {
+        var ops = OperandStack{
+            .sp = vm.sp,
+            .storage = vm.stack,
+        };
+        const cond = ops.pop() catch return VmTrapError.StackUnderflow;
+        vm.sp = ops.sp;
+
+        switch (cond) {
+            .boolean => |b| if (!b) try vm.handleGoto(offset),
+            else => return VmTrapError.TypeMismatch,
+        }
     }
 
     pub fn single(vm: *Vm) VmTrapError!void {
@@ -385,8 +397,9 @@ pub const Vm = struct {
             .nop => return vm.handleNop(),
             .add => return try vm.handleAdd(),
             .sub => return try vm.handleSub(),
-            .goto => return try vm.handeGoto(instr),
-            .if_false_goto => try vm.handleIfFalseGoto(),
+            .goto => return try vm.handleGoto(instr.sig.imm),
+            .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
+            else => return VmTrapError.IllegalInstruction,
         }
     }
 };
