@@ -152,3 +152,56 @@ test "vm traps are terminal" {
     try t.expectError(VmTrapError.Trapped, vm.single());
     try t.expectEqual(ip_after_trap, vm.ip);
 }
+
+test "vm integer arithmetic edges" {
+    const t = @import("std").testing;
+    const max = @import("std").math.maxInt(i64);
+    const min = @import("std").math.minInt(i64);
+
+    const add: Instruction = .{ .simple = .{ .op = .add } };
+    const sub: Instruction = .{ .simple = .{ .op = .sub } };
+    const mul: Instruction = .{ .simple = .{ .op = .mul } };
+    const div: Instruction = .{ .simple = .{ .op = .div } };
+
+    const TestCase = struct {
+        instr: Instruction,
+        lhs: i64,
+        rhs: i64,
+        expected: ?i64, // null = must trap with ArithmeticError
+    };
+    const cases = [_]TestCase{
+        .{ .instr = add, .lhs = max - 1, .rhs = 1, .expected = max },
+        .{ .instr = add, .lhs = max, .rhs = 1, .expected = null },
+        .{ .instr = sub, .lhs = min + 1, .rhs = 1, .expected = min },
+        .{ .instr = sub, .lhs = min, .rhs = 1, .expected = null },
+        .{ .instr = mul, .lhs = max, .rhs = 1, .expected = max },
+        .{ .instr = mul, .lhs = max, .rhs = 2, .expected = null },
+        .{ .instr = mul, .lhs = min, .rhs = -1, .expected = null },
+        .{ .instr = div, .lhs = min, .rhs = 1, .expected = min },
+        .{ .instr = div, .lhs = min, .rhs = -1, .expected = null },
+        .{ .instr = div, .lhs = 1, .rhs = 0, .expected = null },
+    };
+
+    // Traps are terminal, so every case gets a fresh VM.
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+
+        const vm: *Vm = try createTestVm(&stack, &frames);
+        defer destroyTestVm(vm);
+
+        vm.program = .{ .code = &.{case.instr} };
+        stack[0] = .{ .integer = case.lhs };
+        stack[1] = .{ .integer = case.rhs };
+        vm.sp = 2;
+
+        if (case.expected) |expected| {
+            try vm.single();
+            try t.expectEqual(1, vm.sp);
+            try t.expectEqual(expected, stack[0].integer);
+        } else {
+            try t.expectError(VmTrapError.ArithmeticError, vm.single());
+            try t.expect(vm.trapped);
+        }
+    }
+}

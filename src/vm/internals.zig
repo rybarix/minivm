@@ -5,8 +5,8 @@ const Opcode = enum(u8) {
     nop = 0x1,
     add = 0x2,
     sub = 0x3,
-    mul = 0x4, // not implemented
-    div = 0x5, // not implemented
+    mul = 0x4,
+    div = 0x5,
     mod = 0x6,
     badd = 0x7,
     bor = 0x8,
@@ -116,10 +116,19 @@ const BinaryOp = enum {
     bin_or,
 };
 
+/// Unwraps the result of @addWithOverflow & co. Overflow traps.
+fn noOverflow(result: struct { i64, u1 }) VmTrapError!i64 {
+    if (result[1] != 0) return VmTrapError.ArithmeticError;
+    return result[0];
+}
+
+/// Integer ops never rely on Zig safety checks: overflow, division by zero
+/// and minInt / -1 are checked explicitly and trap in every build mode.
+/// Float ops follow IEEE 754 (inf / NaN), which is defined behaviour.
 fn executeBinary(
     stack: *OperandStack,
     comptime op: BinaryOp,
-) !void {
+) VmTrapError!void {
     const rhs = try stack.pop();
     const lhs = try stack.pop();
 
@@ -127,15 +136,20 @@ fn executeBinary(
         .integer => |a| switch (rhs) {
             .integer => |b| .{
                 .integer = switch (op) {
-                    .add => a + b,
-                    .sub => a - b,
-                    .mul => a * b,
-                    .div => @divTrunc(a, b),
+                    .add => try noOverflow(@addWithOverflow(a, b)),
+                    .sub => try noOverflow(@subWithOverflow(a, b)),
+                    .mul => try noOverflow(@mulWithOverflow(a, b)),
+                    .div => blk: {
+                        if (b == 0) return VmTrapError.ArithmeticError;
+                        if (a == @import("std").math.minInt(i64) and b == -1)
+                            return VmTrapError.ArithmeticError;
+                        break :blk @divTrunc(a, b);
+                    },
                     .bin_and => a & b,
                     .bin_or => a | b,
                 },
             },
-            else => return error.TypeMismatch,
+            else => return VmTrapError.TypeMismatch,
         },
         .float => |a| switch (rhs) {
             .float => |b| .{
@@ -146,12 +160,12 @@ fn executeBinary(
                     .div => a / b,
                     .bin_and,
                     .bin_or,
-                    => return error.UnsupportedOperation,
+                    => return VmTrapError.TypeMismatch,
                 },
             },
-            else => return error.TypeMismatch,
+            else => return VmTrapError.TypeMismatch,
         },
-        else => return error.TypeMismatch,
+        else => return VmTrapError.TypeMismatch,
     };
 
     try stack.push(result);
@@ -243,6 +257,7 @@ pub const VmTrapError = error{
     IllegalIp,
     IllegalFrameState,
     ArithmeticError,
+    StackOverflow,
     StackUnderflow,
     TypeMismatch,
     /// The VM already trapped. Traps are terminal; nothing runs after one.
@@ -342,20 +357,12 @@ pub const Vm = struct {
     fn handleHalt(vm: *Vm) void {
         vm.halted = true;
     }
-    fn handleAdd(vm: *Vm) VmTrapError!void {
+    fn handleBinary(vm: *Vm, comptime op: BinaryOp) VmTrapError!void {
         var ops = OperandStack{
             .sp = vm.sp,
             .storage = vm.stack,
         };
-        executeBinary(&ops, .add) catch return VmTrapError.ArithmeticError;
-        vm.sp = ops.sp;
-    }
-    fn handleSub(vm: *Vm) VmTrapError!void {
-        var ops = OperandStack{
-            .sp = vm.sp,
-            .storage = vm.stack,
-        };
-        executeBinary(&ops, .sub) catch return VmTrapError.ArithmeticError;
+        try executeBinary(&ops, op);
         vm.sp = ops.sp;
     }
     fn handleGotoBounds(endi: u32, ip: u32, offset: i24) VmTrapError!u32 {
@@ -387,7 +394,7 @@ pub const Vm = struct {
             .sp = vm.sp,
             .storage = vm.stack,
         };
-        const cond = ops.pop() catch return VmTrapError.StackUnderflow;
+        const cond = try ops.pop();
         vm.sp = ops.sp;
 
         switch (cond) {
@@ -416,8 +423,10 @@ pub const Vm = struct {
         switch (opcode) {
             .halt => return vm.handleHalt(),
             .nop => return vm.handleNop(),
-            .add => return try vm.handleAdd(),
-            .sub => return try vm.handleSub(),
+            .add => return try vm.handleBinary(.add),
+            .sub => return try vm.handleBinary(.sub),
+            .mul => return try vm.handleBinary(.mul),
+            .div => return try vm.handleBinary(.div),
             .goto => return try vm.handleGoto(instr.sig.imm),
             .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
             else => return VmTrapError.IllegalInstruction,
