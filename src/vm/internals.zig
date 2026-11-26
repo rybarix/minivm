@@ -33,10 +33,24 @@ pub const Instruction = packed union {
 
 pub const Program = struct {
     code: []const Instruction = &.{},
+    /// Indexed by `call imm24`.
+    functions: []const FnProto = &.{},
 };
 
+/// One entry of the program's function table. Everything `call` needs to
+/// set up a frame. The verifier checks
+/// `entry_ip < code.len` and `arity <= locals_count`, and `call` re-checks what it relies on.
 const FnProto = struct {
+    /// First instruction of the function.
+    entry_ip: u32,
+    /// Arguments popped from the caller's operand stack. They become the
+    /// first `arity` locals.
     arity: u8,
+    /// Total locals, arguments included.
+    locals_count: u16,
+    /// Size of the function's operand area.
+    max_operands: u16,
+    /// Values `ret` hands back to the caller (fixed per function).
     return_count: u8,
 };
 
