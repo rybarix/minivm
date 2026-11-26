@@ -205,3 +205,24 @@ test "vm integer arithmetic edges" {
         }
     }
 }
+
+test "vm does nothing after halt" {
+    const t = @import("std").testing;
+    var stack: [4]Value = undefined;
+    var frames: [2]Frame = undefined;
+
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    const halt: Instruction = .{ .simple = .{ .op = .halt } };
+
+    // | halt |  after it ip == code.len
+    // Executing again would trap IllegalIp.
+    vm.program = .{ .code = &.{halt} };
+    try vm.single();
+    try t.expect(vm.halted);
+
+    try vm.single();
+    try t.expectEqual(1, vm.ip);
+    try t.expect(!vm.trapped);
+}

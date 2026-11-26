@@ -406,8 +406,10 @@ pub const Vm = struct {
 
     /// Executes one instruction. Traps are terminal: the first error marks
     /// the VM as trapped and every later call returns `Trapped`.
+    /// After `halt` it does nothing
     pub fn single(vm: *Vm) VmTrapError!void {
         if (vm.trapped) return VmTrapError.Trapped;
+        if (vm.halted) return;
 
         vm.step() catch |err| {
             vm.trapped = true;
