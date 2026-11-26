@@ -301,6 +301,9 @@ pub const Vm = struct {
             .operand_end = operand_end,
         };
 
+        // Non-argument locals hold whatever an earlier frame left behind
+        @memset(vm.stack[base + arg_count .. base + locals_count], Value.nilValue());
+
         vm.fp += 1;
         vm.sp = base + locals_count;
     }
@@ -586,6 +589,33 @@ test "operand stack is bounded to the current frame" {
     // sp outside the frame's operand area is a broken invariant.
     vm.sp = 1;
     try t.expectError(VmTrapError.IllegalFrameState, vm.handleBinary(.add));
+}
+
+test "pushFrame clears non-argument locals" {
+    const t = @import("std").testing;
+
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    // Leftovers from an earlier frame.
+    for (&stack) |*slot| slot.* = .{ .integer = 99 };
+
+    // Caller pushed two arguments.
+    stack[0] = .{ .integer = 1 };
+    stack[1] = .{ .integer = 2 };
+    vm.sp = 2;
+
+    // Callee: 2 args, 4 locals in total.
+    try vm.pushFrame(4, 1, 2, 0);
+
+    try t.expectEqual(1, stack[0].integer); // args untouched
+    try t.expectEqual(2, stack[1].integer);
+    try t.expect(stack[2] == .nil); // extra locals cleared
+    try t.expect(stack[3] == .nil);
+    try t.expectEqual(99, stack[4].integer); // operand area not touched
+    try t.expectEqual(4, vm.sp);
 }
 
 test "no frameless execution" {
