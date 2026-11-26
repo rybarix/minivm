@@ -45,6 +45,10 @@ const FnProto = struct {
 pub const Frame = struct {
     base: u32,
     return_ip: u32,
+    /// Absolute stack indices of this frame's operand area:
+    /// `stack[operand_base..operand_end]`. Operand ops never reach outside it.
+    operand_base: u32,
+    operand_end: u32,
 };
 
 const FrameError = error{
@@ -55,21 +59,6 @@ const FrameError = error{
     InvalidFrameLayout,
     InvalidInstructionPointer,
 };
-
-/// when creating the stack:
-/// const operand_base = base + local_count;
-/// var operands = OperandStack{
-///     .frame = f,
-///     .storage = vm.stack[operand_base..frame_end],
-/// };
-///
-///
-pub fn initOperandStack(frame: *Frame, vm_stack: []Value, operand_base: usize, frame_end: usize) OperandStack {
-    return .{
-        .frame = frame,
-        .storage = vm_stack[operand_base..frame_end],
-    };
-}
 
 const OperandStack = struct {
     sp: usize,
@@ -302,10 +291,14 @@ pub const Vm = struct {
         if (vm.stack.len - base < needed) return error.StackOverflow;
 
         const base_u32 = stdMathCast(u32, base) orelse return error.StackOverflow;
+        const operand_base = stdMathCast(u32, base + locals_count) orelse return error.StackOverflow;
+        const operand_end = stdMathCast(u32, base + needed) orelse return error.StackOverflow;
 
         vm.frames[vm.fp] = Frame{
             .base = base_u32,
             .return_ip = return_ip,
+            .operand_base = operand_base,
+            .operand_end = operand_end,
         };
 
         vm.fp += 1;
@@ -357,13 +350,32 @@ pub const Vm = struct {
     fn handleHalt(vm: *Vm) void {
         vm.halted = true;
     }
-    fn handleBinary(vm: *Vm, comptime op: BinaryOp) VmTrapError!void {
-        var ops = OperandStack{
-            .sp = vm.sp,
-            .storage = vm.stack,
+    /// Operand stack view limited to the current frame's operand area.
+    /// `ops.sp` is relative to `frame.operand_base`.
+    /// Writes back with `vm.sp = frame.operand_base + ops.sp`.
+    fn frameOperands(vm: *Vm, frame: *const Frame) VmTrapError!OperandStack {
+        if (frame.operand_base > frame.operand_end) return VmTrapError.IllegalFrameState;
+        if (frame.operand_end > vm.stack.len) return VmTrapError.IllegalFrameState;
+        if (vm.sp < frame.operand_base or vm.sp > frame.operand_end)
+            return VmTrapError.IllegalFrameState;
+
+        return .{
+            .sp = vm.sp - frame.operand_base,
+            .storage = vm.stack[frame.operand_base..frame.operand_end],
         };
+    }
+
+    /// The frame instructions execute in. There is no frameless execution.
+    fn activeFrame(vm: *Vm) VmTrapError!*const Frame {
+        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.IllegalFrameState;
+        return &vm.frames[vm.fp - 1];
+    }
+
+    fn handleBinary(vm: *Vm, comptime op: BinaryOp) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
         try executeBinary(&ops, op);
-        vm.sp = ops.sp;
+        vm.sp = frame.operand_base + ops.sp;
     }
     fn handleGotoBounds(endi: u32, ip: u32, offset: i24) VmTrapError!u32 {
         if (ip > endi) return VmTrapError.IllegalJump;
@@ -390,12 +402,10 @@ pub const Vm = struct {
     /// Pops the condition. Jumps only on `false`, falls through on `true`.
     /// Any non-boolean condition traps.
     fn handleIfFalseGoto(vm: *Vm, offset: i24) VmTrapError!void {
-        var ops = OperandStack{
-            .sp = vm.sp,
-            .storage = vm.stack,
-        };
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
         const cond = try ops.pop();
-        vm.sp = ops.sp;
+        vm.sp = frame.operand_base + ops.sp;
 
         switch (cond) {
             .boolean => |b| if (!b) try vm.handleGoto(offset),
@@ -548,6 +558,51 @@ test "vm goto" {
 
 }
 
+test "operand stack is bounded to the current frame" {
+    const t = @import("std").testing;
+
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    stack[0] = .{ .integer = 1 };
+    stack[1] = .{ .integer = 2 };
+    vm.sp = 2;
+
+    // Callee: no args, no locals, room for one operand.
+    try vm.pushFrame(0, 1, 0, 0);
+
+    // The callee's operand area is empty.
+    // It must not see the caller's values.
+    try t.expectError(VmTrapError.StackUnderflow, vm.handleBinary(.add));
+
+    // Fill the single slot so the second value can't fit.
+    stack[2] = .{ .integer = 3 };
+    vm.sp = 3;
+    var ops = try vm.frameOperands(try vm.activeFrame());
+    try t.expectError(error.StackOverflow, ops.push(.{ .integer = 4 }));
+
+    // sp outside the frame's operand area is a broken invariant.
+    vm.sp = 1;
+    try t.expectError(VmTrapError.IllegalFrameState, vm.handleBinary(.add));
+}
+
+test "no frameless execution" {
+    const t = @import("std").testing;
+
+    var stack: [4]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+
+    stack[0] = .{ .integer = 1 };
+    stack[1] = .{ .integer = 2 };
+    vm.sp = 2;
+    vm.program = .{ .code = &.{.{ .simple = .{ .op = .add } }} };
+
+    try t.expectError(VmTrapError.IllegalFrameState, vm.single());
+}
+
 test "raw frames" {
     const t = @import("std").testing;
 
@@ -575,14 +630,20 @@ test "raw frames" {
     try t.expect(result.equal(Value{ .integer = 50 }));
 }
 
+/// Test VMs start inside a root frame whose operand area spans the whole
+/// stack, the way the entry function will.
 pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
     const allocator = @import("std").heap.page_allocator;
 
     const vm = try allocator.create(Vm);
+    errdefer allocator.destroy(vm);
     vm.* = .{
         .stack = stack,
         .frames = frames,
     };
+    const max_operands = @import("std").math.cast(u16, stack.len) orelse
+        return error.TestStackTooLarge;
+    try vm.pushFrame(0, max_operands, 0, 0);
     return vm;
 }
 
