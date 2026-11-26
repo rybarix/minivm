@@ -13,6 +13,7 @@ const Opcode = enum(u8) {
     bxor = 0x9,
     goto = 0xa,
     if_false_goto = 0xb,
+    call = 0xc,
 };
 
 pub const Instruction = packed union {
@@ -249,6 +250,7 @@ pub const VmTrapError = error{
     IllegalInstruction,
     IllegalJump,
     IllegalIp,
+    IllegalFunction,
     IllegalFrameState,
     ArithmeticError,
     StackOverflow,
@@ -286,6 +288,14 @@ pub const Vm = struct {
         if (locals_count < arg_count) return VmTrapError.InvalidFrameLayout;
         if (vm.sp < arg_count) return VmTrapError.StackUnderflow;
         if (vm.sp > vm.stack.len) return VmTrapError.StackOverflow;
+
+        // Arguments must come from the caller's operand stack, never from
+        // its locals or anything below. (The root frame has no caller.)
+        if (vm.fp > 0) {
+            const caller = &vm.frames[vm.fp - 1];
+            if (vm.sp > caller.operand_end) return VmTrapError.IllegalFrameState;
+            if (vm.sp - arg_count < caller.operand_base) return VmTrapError.StackUnderflow;
+        }
 
         const base = vm.sp - arg_count;
         const needed = @as(usize, locals_count) + @as(usize, max_operands);
@@ -404,6 +414,23 @@ pub const Vm = struct {
         vm.ip = try Vm.handleGotoBounds(code_len, vm.ip, offset);
     }
 
+    /// Calls function `index` from the program's function table. Its
+    /// arguments are the top `arity` values of the caller's operand stack;
+    /// they become the callee's first locals.
+    fn handleCall(vm: *Vm, index: u24) VmTrapError!void {
+        if (index >= vm.program.functions.len) return VmTrapError.IllegalFunction;
+        const callee = vm.program.functions[index];
+
+        try vm.pushFrame(
+            callee.locals_count,
+            callee.max_operands,
+            callee.arity,
+            vm.ip, // already points past the call
+        );
+        // entry_ip is not checked here: fetch traps IllegalIp on a bad one.
+        vm.ip = callee.entry_ip;
+    }
+
     /// Pops the condition. Jumps only on `false`, falls through on `true`.
     /// Any non-boolean condition traps.
     fn handleIfFalseGoto(vm: *Vm, offset: i24) VmTrapError!void {
@@ -446,6 +473,7 @@ pub const Vm = struct {
             .div => return try vm.handleBinary(.div),
             .goto => return try vm.handleGoto(instr.sig.imm),
             .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
+            .call => return try vm.handleCall(instr.unsig.imm),
             else => return VmTrapError.IllegalInstruction,
         }
     }

@@ -3,6 +3,7 @@ const Value = @import("./value.zig").Value;
 
 const Vm = internals.Vm;
 const Frame = internals.Frame;
+const Program = internals.Program;
 const Instruction = internals.Instruction;
 const VmTrapError = internals.VmTrapError;
 const createTestVm = internals.createTestVm;
@@ -225,4 +226,117 @@ test "vm does nothing after halt" {
     try vm.single();
     try t.expectEqual(1, vm.ip);
     try t.expect(!vm.trapped);
+}
+
+test "vm call sets up the callee frame" {
+    const t = @import("std").testing;
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
+    const nop: Instruction = .{ .simple = .{ .op = .nop } };
+    const halt: Instruction = .{ .simple = .{ .op = .halt } };
+
+    // | call 0 | halt | nop (fn 0) |
+    vm.program = .{
+        .code = &.{ call0, halt, nop },
+        .functions = &.{
+            .{ .entry_ip = 2, .arity = 2, .locals_count = 3, .max_operands = 2, .return_count = 1 },
+        },
+    };
+    // Caller pushed two arguments.
+    stack[0] = .{ .integer = 10 };
+    stack[1] = .{ .integer = 20 };
+    vm.sp = 2;
+
+    try vm.single();
+
+    try t.expectEqual(2, vm.ip); // at the callee's entry
+    try t.expectEqual(2, vm.fp); // root + callee
+    try t.expectEqual(1, vm.frames[1].return_ip); // back to `halt`
+    try t.expectEqual(0, vm.frames[1].base); // args become locals 0 and 1
+    try t.expectEqual(10, stack[0].integer);
+    try t.expectEqual(20, stack[1].integer);
+    try t.expect(stack[2] == .nil); // third local cleared
+    try t.expectEqual(3, vm.sp); // empty operand area right after the locals
+}
+
+test "vm call traps" {
+    const t = @import("std").testing;
+
+    const nop: Instruction = .{ .simple = .{ .op = .nop } };
+    const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
+    const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
+    const call5: Instruction = .{ .unsig = .{ .op = .call, .imm = 5 } };
+
+    const TestCase = struct {
+        name: []const u8,
+        program: Program,
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "function index out of range",
+            .program = .{ .code = &.{call5} },
+            .expected = VmTrapError.IllegalFunction,
+        },
+        .{
+            .name = "not enough arguments",
+            .program = .{
+                .code = &.{ call0, nop },
+                .functions = &.{
+                    .{ .entry_ip = 1, .arity = 1, .locals_count = 1, .max_operands = 0, .return_count = 0 },
+                },
+            },
+            .expected = VmTrapError.StackUnderflow,
+        },
+        .{
+            // A has 2 locals and an empty operand stack, then calls B(arity 2).
+            // B must not receive A's locals as its arguments.
+            .name = "arguments never come from the caller's locals",
+            .program = .{
+                .code = &.{ call0, call1, nop },
+                .functions = &.{
+                    .{ .entry_ip = 1, .arity = 0, .locals_count = 2, .max_operands = 2, .return_count = 0 },
+                    .{ .entry_ip = 2, .arity = 2, .locals_count = 2, .max_operands = 0, .return_count = 0 },
+                },
+            },
+            .expected = VmTrapError.StackUnderflow,
+        },
+        .{
+            .name = "unbounded recursion",
+            .program = .{
+                .code = &.{call0},
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+                },
+            },
+            .expected = VmTrapError.FrameOverflow,
+        },
+    };
+
+    // Traps are terminal, so every case gets a fresh VM.
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [4]Frame = undefined;
+
+        const vm: *Vm = try createTestVm(&stack, &frames);
+        defer destroyTestVm(vm);
+        vm.program = case.program;
+
+        const max_steps = 10;
+        const err = for (0..max_steps) |_| {
+            vm.single() catch |e| break e;
+        } else {
+            @import("std").debug.print("no trap: {s}\n", .{case.name});
+            return error.TestExpectedTrap;
+        };
+        t.expectEqual(case.expected, err) catch |e| {
+            @import("std").debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+    }
 }
