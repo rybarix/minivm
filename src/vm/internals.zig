@@ -83,6 +83,7 @@ const OperandStack = struct {
     }
 
     pub fn pop(self: *OperandStack) !Value {
+        if (self.sp > self.storage.len) return error.StackOverflow;
         if (self.sp == 0) return error.StackUnderflow;
 
         self.sp -= 1;
@@ -90,6 +91,7 @@ const OperandStack = struct {
     }
 
     pub fn peek(self: *const OperandStack) !Value {
+        if (self.sp > self.storage.len) return error.StackOverflow;
         if (self.sp == 0) return error.StackUnderflow;
 
         return self.storage[self.sp - 1];
@@ -243,6 +245,8 @@ pub const VmTrapError = error{
     ArithmeticError,
     StackUnderflow,
     TypeMismatch,
+    /// The VM already trapped. Traps are terminal; nothing runs after one.
+    Trapped,
 };
 
 pub const Vm = struct {
@@ -254,6 +258,8 @@ pub const Vm = struct {
     fp: usize = 0,
 
     halted: bool = false,
+    /// Set on the first trap. Once set, the VM refuses to execute.
+    trapped: bool = false,
 
     fn currentFrame(vm: *Vm) FrameError!*Frame {
         if (vm.fp == 0 or vm.fp > vm.frames.len) return error.FrameUnderflow;
@@ -322,6 +328,10 @@ pub const Vm = struct {
     }
 
     fn fetch(vm: *Vm) VmTrapError!Instruction {
+        // TODO: `vm.ip += 1` overflows when code.len > maxInt(u32)
+        // (ip = 0xFFFFFFFF passes the bounds check below). Reject such
+        // programs once at load time (loadProgram), then the checked
+        // cast in handleGoto can become a plain cast too.
         if (vm.ip >= vm.program.code.len) return VmTrapError.IllegalIp;
         const instr = vm.program.code[vm.ip];
         vm.ip += 1;
@@ -386,7 +396,18 @@ pub const Vm = struct {
         }
     }
 
+    /// Executes one instruction. Traps are terminal: the first error marks
+    /// the VM as trapped and every later call returns `Trapped`.
     pub fn single(vm: *Vm) VmTrapError!void {
+        if (vm.trapped) return VmTrapError.Trapped;
+
+        vm.step() catch |err| {
+            vm.trapped = true;
+            return err;
+        };
+    }
+
+    fn step(vm: *Vm) VmTrapError!void {
         // Fetch & Decode
         const instr = try vm.fetch();
         const opcode: Opcode = instr.sig.op;
