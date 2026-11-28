@@ -340,3 +340,129 @@ test "vm call traps" {
         };
     }
 }
+
+test "vm ret hands results back to the caller" {
+    const t = @import("std").testing;
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+    const halt: Instruction = .{ .simple = .{ .op = .halt } };
+
+    // | call 0 | halt | ret (fn 0) |
+    vm.program = .{
+        .code = &.{ call0, halt, ret },
+        .functions = &.{
+            .{ .entry_ip = 2, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 2 },
+        },
+    };
+    stack[0] = .{ .integer = 7 }; // caller operand below the arguments
+    stack[1] = .{ .integer = 10 }; // arg 0
+    stack[2] = .{ .integer = 20 }; // arg 1
+    vm.sp = 3;
+
+    try vm.single(); // call: callee base = 1, locals at 1..3, operands at 3..5
+
+    // The callee leaves two results on its operand stack.
+    stack[3] = .{ .integer = 30 };
+    stack[4] = .{ .integer = 40 };
+    vm.sp = 5;
+
+    try vm.single(); // ret
+
+    try t.expectEqual(1, vm.ip); // back at `halt`
+    try t.expectEqual(1, vm.fp);
+    try t.expectEqual(3, vm.sp); // 7, 30, 40
+    try t.expectEqual(7, stack[0].integer); // untouched
+    try t.expectEqual(30, stack[1].integer); // results replaced the arguments
+    try t.expectEqual(40, stack[2].integer);
+}
+
+test "vm ret traps" {
+    const t = @import("std").testing;
+
+    const halt: Instruction = .{ .simple = .{ .op = .halt } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+    const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
+    const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
+
+    const TestCase = struct {
+        name: []const u8,
+        program: Program,
+        calls: usize, // instructions to run before the callee pushes results
+        results: usize, // values the callee leaves on its operand stack
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "fewer results than return_count",
+            .program = .{
+                .code = &.{ call0, halt, ret },
+                .functions = &.{
+                    .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 2 },
+                },
+            },
+            .calls = 1,
+            .results = 1,
+            .expected = VmTrapError.ReturnCountMismatch,
+        },
+        .{
+            .name = "more results than return_count",
+            .program = .{
+                .code = &.{ call0, halt, ret },
+                .functions = &.{
+                    .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 },
+                },
+            },
+            .calls = 1,
+            .results = 2,
+            .expected = VmTrapError.ReturnCountMismatch,
+        },
+        .{
+            // A has room for one operand; B returns three into it.
+            .name = "results don't fit the caller's operand area",
+            .program = .{
+                .code = &.{ call0, call1, ret },
+                .functions = &.{
+                    .{ .entry_ip = 1, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+                    .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 3 },
+                },
+            },
+            .calls = 2,
+            .results = 3,
+            .expected = VmTrapError.StackOverflow,
+        },
+        .{
+            .name = "ret from the outermost frame (until FINISHED exists)",
+            .program = .{ .code = &.{ret} },
+            .calls = 0,
+            .results = 0,
+            .expected = VmTrapError.FrameUnderflow,
+        },
+    };
+
+    // Traps are terminal, so every case gets a fresh VM.
+    for (cases) |case| {
+        var stack: [16]Value = undefined;
+        var frames: [4]Frame = undefined;
+
+        const vm: *Vm = try createTestVm(&stack, &frames);
+        defer destroyTestVm(vm);
+        vm.program = case.program;
+
+        for (0..case.calls) |_| try vm.single();
+        for (0..case.results) |i| {
+            stack[vm.sp] = .{ .integer = @intCast(i) };
+            vm.sp += 1;
+        }
+
+        t.expectError(case.expected, vm.single()) catch |e| {
+            @import("std").debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+    }
+}

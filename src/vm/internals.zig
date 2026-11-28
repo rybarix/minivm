@@ -14,6 +14,7 @@ const Opcode = enum(u8) {
     goto = 0xa,
     if_false_goto = 0xb,
     call = 0xc,
+    ret = 0xd,
 };
 
 pub const Instruction = packed union {
@@ -64,6 +65,8 @@ pub const Frame = struct {
     /// `stack[operand_base..operand_end]`. Operand ops never reach outside it.
     operand_base: u32,
     operand_end: u32,
+    /// Exactly this many values are handed back to the caller on `ret`.
+    return_count: u8,
 };
 
 const OperandStack = struct {
@@ -258,6 +261,9 @@ pub const VmTrapError = error{
     FrameOverflow,
     FrameUnderflow,
     InvalidFrameLayout,
+    /// `ret` found a different number of operands than the function's
+    /// fixed return count.
+    ReturnCountMismatch,
     TypeMismatch,
     /// The VM already trapped. Traps are terminal; nothing runs after one.
     Trapped,
@@ -280,6 +286,7 @@ pub const Vm = struct {
         locals_count: u16,
         max_operands: u16,
         arg_count: u16,
+        return_count: u8,
         return_ip: u32,
     ) VmTrapError!void {
         const stdMathCast = @import("std").math.cast;
@@ -301,6 +308,8 @@ pub const Vm = struct {
         const needed = @as(usize, locals_count) + @as(usize, max_operands);
 
         if (vm.stack.len - base < needed) return VmTrapError.StackOverflow;
+        // From here: base + arg_count <= base + locals_count <= base + needed
+        // <= stack.len, so none of the additions below can overflow.
 
         const base_u32 = stdMathCast(u32, base) orelse return VmTrapError.StackOverflow;
         const operand_base = stdMathCast(u32, base + locals_count) orelse return VmTrapError.StackOverflow;
@@ -311,6 +320,7 @@ pub const Vm = struct {
             .return_ip = return_ip,
             .operand_base = operand_base,
             .operand_end = operand_end,
+            .return_count = return_count,
         };
 
         // Non-argument locals hold whatever an earlier frame left behind
@@ -320,33 +330,36 @@ pub const Vm = struct {
         vm.sp = base + locals_count;
     }
 
-    fn popFrameValue(vm: *Vm) VmTrapError!void {
-        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
+    /// Returns from the current frame. Its operand stack must hold exactly
+    /// `return_count` values; they are moved down to the frame's base, where
+    /// the caller's arguments were, and become operands of the caller.
+    fn popFrame(vm: *Vm) VmTrapError!void {
+        // Returning from the outermost frame ends the run (not wired yet).
+        if (vm.fp < 2 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
 
-        const popped = vm.frames[vm.fp - 1];
-        const base: usize = popped.base;
+        const callee = &vm.frames[vm.fp - 1];
+        const caller = &vm.frames[vm.fp - 2];
+        const n: usize = callee.return_count;
 
-        if (vm.sp <= base) return VmTrapError.StackUnderflow;
-        if (vm.sp > vm.stack.len) return VmTrapError.StackOverflow;
+        const ops = try vm.frameOperands(callee);
+        if (ops.count() != n) return VmTrapError.ReturnCountMismatch;
 
-        const returning_value = vm.stack[vm.sp - 1];
-        vm.stack[base] = returning_value;
-        vm.sp = base + 1;
-        vm.ip = popped.return_ip;
-        vm.fp -= 1;
-    }
+        // Results land where the arguments were: inside the caller's operand
+        // area, and they must fit there. Written as subtractions after
+        // ordering checks, so nothing here can overflow or underflow.
+        const base: usize = callee.base;
+        if (caller.operand_end > vm.stack.len) return VmTrapError.IllegalFrameState;
+        if (base < caller.operand_base or base > caller.operand_end)
+            return VmTrapError.IllegalFrameState;
+        if (n > caller.operand_end - base) return VmTrapError.StackOverflow;
+        // From here: base + n <= caller.operand_end <= stack.len.
 
-    fn popFrameVoid(vm: *Vm) VmTrapError!void {
-        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
+        // The ranges may overlap
+        // Top n operands from the callee's own operand stack (count() == n).
+        @memmove(vm.stack[base .. base + n], ops.storage[ops.sp - n .. ops.sp]);
 
-        const popped = vm.frames[vm.fp - 1];
-        const base: usize = popped.base;
-
-        if (vm.sp < base) return VmTrapError.StackUnderflow;
-        if (base > vm.stack.len) return VmTrapError.StackOverflow;
-
-        vm.sp = base;
-        vm.ip = popped.return_ip;
+        vm.sp = base + n;
+        vm.ip = callee.return_ip;
         vm.fp -= 1;
     }
 
@@ -425,6 +438,7 @@ pub const Vm = struct {
             callee.locals_count,
             callee.max_operands,
             callee.arity,
+            callee.return_count,
             vm.ip, // already points past the call
         );
         // entry_ip is not checked here: fetch traps IllegalIp on a bad one.
@@ -474,6 +488,7 @@ pub const Vm = struct {
             .goto => return try vm.handleGoto(instr.sig.imm),
             .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
             .call => return try vm.handleCall(instr.unsig.imm),
+            .ret => return try vm.popFrame(),
             else => return VmTrapError.IllegalInstruction,
         }
     }
@@ -606,7 +621,7 @@ test "operand stack is bounded to the current frame" {
     vm.sp = 2;
 
     // Callee: no args, no locals, room for one operand.
-    try vm.pushFrame(0, 1, 0, 0);
+    try vm.pushFrame(0, 1, 0, 0, 0);
 
     // The callee's operand area is empty.
     // It must not see the caller's values.
@@ -640,7 +655,7 @@ test "pushFrame clears non-argument locals" {
     vm.sp = 2;
 
     // Callee: 2 args, 4 locals in total.
-    try vm.pushFrame(4, 1, 2, 0);
+    try vm.pushFrame(4, 1, 2, 0, 0);
 
     try t.expectEqual(1, stack[0].integer); // args untouched
     try t.expectEqual(2, stack[1].integer);
@@ -675,12 +690,12 @@ test "raw frames" {
 
     // Basically a main function
     stack[0] = Value{ .integer = 10 }; // Local 0
-    try vm.pushFrame(1, 3, 0, 0);
+    try vm.pushFrame(1, 3, 0, 0, 0);
     stack[1] = Value{ .integer = 20 }; // Stack 0
     stack[2] = Value{ .integer = 30 }; // Stack 1
     vm.sp += 2;
     try t.expectEqual(3, vm.sp);
-    try vm.pushFrame(3, 3, 2, 0); // add(a,b) -> a+b
+    try vm.pushFrame(3, 3, 2, 1, 0); // add(a,b) -> a+b
     try t.expectEqual(4, vm.sp);
     // call add
     var ops: OperandStack = .{
@@ -705,7 +720,7 @@ pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
     };
     const max_operands = @import("std").math.cast(u16, stack.len) orelse
         return error.TestStackTooLarge;
-    try vm.pushFrame(0, max_operands, 0, 0);
+    try vm.pushFrame(0, max_operands, 0, 0, 0);
     return vm;
 }
 
