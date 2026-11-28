@@ -6,6 +6,7 @@ const Frame = internals.Frame;
 const Program = internals.Program;
 const Instruction = internals.Instruction;
 const VmTrapError = internals.VmTrapError;
+const RunError = internals.RunError;
 const createTestVm = internals.createTestVm;
 const destroyTestVm = internals.destroyTestVm;
 
@@ -486,4 +487,113 @@ test "vm halt inside a call finishes the run" {
     try t.expectEqual(.finished, vm.state);
     try t.expectEqual(0, vm.fp); // all frames dropped
     try t.expectEqual(0, vm.results().?.len); // halt has no results
+}
+
+test "vm run executes the entry function to completion" {
+    const t = @import("std").testing;
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+
+    const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+
+    // fn 0 (entry, 2 args): | call 1 | ret |      fn 1: | ret |
+    vm.program = .{
+        .code = &.{ call1, ret, ret },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 0, .return_count = 0 },
+            .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+        },
+    };
+
+    try t.expect(vm.results() == null);
+    try vm.run(0, &.{ .{ .integer = 1 }, .{ .boolean = true } });
+
+    try t.expectEqual(.finished, vm.state);
+    try t.expectEqual(0, vm.fp);
+    try t.expectEqual(0, vm.results().?.len);
+
+    // One run per VM: a second call is rejected and the VM stays finished.
+    try t.expectError(RunError.NotReady, vm.run(0, &.{ .{ .integer = 1 }, .{ .integer = 2 } }));
+    try t.expectEqual(.finished, vm.state);
+}
+
+test "vm run rejects bad input and stays ready" {
+    const t = @import("std").testing;
+
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+    const program: Program = .{
+        .code = &.{ret},
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 1, .locals_count = 1, .max_operands = 0, .return_count = 0 },
+            .{ .entry_ip = 0, .arity = 9, .locals_count = 9, .max_operands = 0, .return_count = 0 },
+        },
+    };
+
+    const nine_nils: [9]Value = @splat(Value.nilValue());
+
+    const TestCase = struct {
+        name: []const u8,
+        index: usize,
+        args: []const Value,
+        expected: RunError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "unknown function",
+            .index = 5,
+            .args = &.{},
+            .expected = RunError.IllegalFunction,
+        },
+        .{
+            .name = "wrong number of arguments",
+            .index = 0,
+            .args = &.{},
+            .expected = RunError.ArityMismatch,
+        },
+        .{
+            .name = "non-scalar argument",
+            .index = 0,
+            .args = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
+            .expected = RunError.NonScalarArgument,
+        },
+        .{
+            .name = "arguments don't fit the stack",
+            .index = 1,
+            .args = &nine_nils,
+            .expected = RunError.StackOverflow,
+        },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [4]Frame = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = program };
+
+        t.expectError(case.expected, vm.run(case.index, case.args)) catch |e| {
+            @import("std").debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+        try t.expectEqual(.ready, vm.state);
+    }
+}
+
+test "vm run reports a guest trap" {
+    const t = @import("std").testing;
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+
+    // Entry function adds with an empty operand stack.
+    vm.program = .{
+        .code = &.{.{ .simple = .{ .op = .add } }},
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 0 },
+        },
+    };
+
+    try t.expectError(VmTrapError.StackUnderflow, vm.run(0, &.{}));
+    try t.expectEqual(.trapped, vm.state);
+    try t.expect(vm.results() == null);
 }

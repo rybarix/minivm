@@ -269,6 +269,26 @@ pub const VmTrapError = error{
     Trapped,
 };
 
+/// Errors `Vm.run` can return. If the VM is still `.ready` afterwards, the
+/// call was rejected before anything ran. If it's `.trapped`, the guest trapped.
+pub const RunError = error{
+    /// `run` only works on a READY VM.
+    NotReady,
+    /// `args.len` differs from the entry function's arity.
+    ArityMismatch,
+    /// Only nil, integer, float and boolean cross the host boundary for now.
+    NonScalarArgument,
+} || VmTrapError;
+
+/// Values that can cross the host <-> VM boundary as-is: they carry no
+/// pointers. We eventually implement serialization of complex types between host and VM.
+fn isScalar(value: Value) bool {
+    return switch (value) {
+        .nil, .integer, .float, .boolean => true,
+        .string, .hashmap, .array => false,
+    };
+}
+
 /// Run lifecycle.
 pub const State = enum {
     /// Fresh or reset; waiting for the host to call an entry function.
@@ -387,8 +407,37 @@ pub const Vm = struct {
         vm.state = .finished;
     }
 
+    /// Starts a run: calls function `index` of the program with `args` and
+    /// executes until the run finishes or traps. Read results with `results()`.
+    /// Only works on a READY VM. Arguments must be scalars.
+    /// TODO(fuel): there is no CPU limit yet; an endless loop never returns.
+    pub fn run(vm: *Vm, index: usize, args: []const Value) RunError!void {
+        if (vm.state != .ready) return RunError.NotReady;
+        if (index >= vm.program.functions.len) return RunError.IllegalFunction;
+        const entry = vm.program.functions[index];
+        if (args.len != entry.arity) return RunError.ArityMismatch;
+        for (args) |arg| {
+            if (!isScalar(arg)) return RunError.NonScalarArgument;
+        }
+        if (args.len > vm.stack.len) return RunError.StackOverflow;
+
+        // READY has no frames. The arguments go to the bottom of the stack
+        // and become the entry frame's first locals.
+        vm.fp = 0;
+        @memmove(vm.stack[0..args.len], args);
+        vm.sp = args.len;
+        // The entry frame's return_ip is never used: ret from it finishes the run.
+        try vm.pushFrame(entry.locals_count, entry.max_operands, entry.arity, entry.return_count, 0);
+        vm.ip = entry.entry_ip;
+        vm.state = .running;
+
+        while (vm.state == .running) try vm.single();
+    }
+
     /// The entry function's results once the run has finished, null before.
     /// Empty after `halt`.
+    /// TODO: results must be scalars too once the guest can produce
+    /// strings/arrays/maps; nothing can yet.
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];
@@ -493,12 +542,16 @@ pub const Vm = struct {
     /// Executes one instruction. Traps are terminal: the first error marks
     /// the VM as trapped and every later call returns `Trapped`.
     /// After `halt` it does nothing
+    /// On a READY VM there is no run to step: IllegalFrameState, and the VM
+    /// stays READY. Use `run` to start a run.
+    /// TODO: make private once tests can run whole programs through `run`
+    /// (needs push/load_local).
     pub fn single(vm: *Vm) VmTrapError!void {
         switch (vm.state) {
             .trapped => return VmTrapError.Trapped,
             .finished => return,
-            // TODO: .ready should be rejected once the host call API exists.
-            .ready, .running => {},
+            .ready => return VmTrapError.IllegalFrameState,
+            .running => {},
         }
 
         vm.step() catch |err| {
@@ -741,6 +794,7 @@ test "no frameless execution" {
     vm.program = .{ .code = &.{.{ .simple = .{ .op = .add } }} };
 
     try t.expectError(VmTrapError.IllegalFrameState, vm.single());
+    try t.expectEqual(.ready, vm.state); // rejected, not trapped
 }
 
 test "raw frames" {
