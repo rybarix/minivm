@@ -269,6 +269,18 @@ pub const VmTrapError = error{
     Trapped,
 };
 
+/// Run lifecycle.
+pub const State = enum {
+    /// Fresh or reset; waiting for the host to call an entry function.
+    ready,
+    /// Executing guest code.
+    running,
+    /// The run ended normally (`ret` from the entry frame, or `halt`).
+    finished,
+    /// The run ended with a trap. Terminal until reset.
+    trapped,
+};
+
 pub const Vm = struct {
     ip: u32 = 0,
     program: Program = .{},
@@ -277,9 +289,7 @@ pub const Vm = struct {
     frames: []Frame,
     fp: usize = 0,
 
-    halted: bool = false,
-    /// Set on the first trap. Once set, the VM refuses to execute.
-    trapped: bool = false,
+    state: State = .ready,
 
     fn pushFrame(
         vm: *Vm,
@@ -333,16 +343,19 @@ pub const Vm = struct {
     /// Returns from the current frame. Its operand stack must hold exactly
     /// `return_count` values; they are moved down to the frame's base, where
     /// the caller's arguments were, and become operands of the caller.
+    /// Returning from the entry frame finishes the run instead.
     fn popFrame(vm: *Vm) VmTrapError!void {
-        // Returning from the outermost frame ends the run (not wired yet).
-        if (vm.fp < 2 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
+        if (vm.fp == 0 or vm.fp > vm.frames.len) return VmTrapError.FrameUnderflow;
 
         const callee = &vm.frames[vm.fp - 1];
-        const caller = &vm.frames[vm.fp - 2];
         const n: usize = callee.return_count;
 
         const ops = try vm.frameOperands(callee);
         if (ops.count() != n) return VmTrapError.ReturnCountMismatch;
+
+        if (vm.fp == 1) return vm.finishRun(ops.storage[ops.sp - n .. ops.sp]);
+
+        const caller = &vm.frames[vm.fp - 2];
 
         // Results land where the arguments were: inside the caller's operand
         // area, and they must fit there. Written as subtractions after
@@ -363,6 +376,24 @@ pub const Vm = struct {
         vm.fp -= 1;
     }
 
+    /// Ends the run normally. All frames are dropped and `run_results`
+    /// (possibly none) end up at `stack[0..run_results.len]`, where
+    /// `results()` reads them. `run_results` must be a slice of `vm.stack`.
+    fn finishRun(vm: *Vm, run_results: []const Value) void {
+        // The ranges may overlap
+        @memmove(vm.stack[0..run_results.len], run_results);
+        vm.sp = run_results.len;
+        vm.fp = 0;
+        vm.state = .finished;
+    }
+
+    /// The entry function's results once the run has finished, null before.
+    /// Empty after `halt`.
+    pub fn results(vm: *const Vm) ?[]const Value {
+        if (vm.state != .finished) return null;
+        return vm.stack[0..vm.sp];
+    }
+
     fn fetch(vm: *Vm) VmTrapError!Instruction {
         // TODO: `vm.ip += 1` overflows when code.len > maxInt(u32)
         // (ip = 0xFFFFFFFF passes the bounds check below). Reject such
@@ -376,7 +407,7 @@ pub const Vm = struct {
 
     fn handleNop(_: *Vm) void {}
     fn handleHalt(vm: *Vm) void {
-        vm.halted = true;
+        vm.finishRun(&.{});
     }
     /// Operand stack view limited to the current frame's operand area.
     /// `ops.sp` is relative to `frame.operand_base`.
@@ -463,11 +494,15 @@ pub const Vm = struct {
     /// the VM as trapped and every later call returns `Trapped`.
     /// After `halt` it does nothing
     pub fn single(vm: *Vm) VmTrapError!void {
-        if (vm.trapped) return VmTrapError.Trapped;
-        if (vm.halted) return;
+        switch (vm.state) {
+            .trapped => return VmTrapError.Trapped,
+            .finished => return,
+            // TODO: .ready should be rejected once the host call API exists.
+            .ready, .running => {},
+        }
 
         vm.step() catch |err| {
-            vm.trapped = true;
+            vm.state = .trapped;
             return err;
         };
     }
@@ -665,6 +700,34 @@ test "pushFrame clears non-argument locals" {
     try t.expectEqual(4, vm.sp);
 }
 
+test "ret from the entry frame finishes the run" {
+    const t = @import("std").testing;
+
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+
+    // Entry frame: 1 local, room for 4 operands, returns 2 values.
+    try vm.pushFrame(1, 4, 0, 2, 0);
+    vm.state = .running;
+    vm.program = .{ .code = &.{.{ .simple = .{ .op = .ret } }} };
+
+    // The local sits at stack[0]; the results are pushed above it.
+    stack[1] = .{ .integer = 30 };
+    stack[2] = .{ .integer = 40 };
+    vm.sp = 3;
+
+    try t.expect(vm.results() == null); // not finished yet
+    try vm.single();
+
+    try t.expectEqual(.finished, vm.state);
+    try t.expectEqual(0, vm.fp);
+    const r = vm.results().?;
+    try t.expectEqual(2, r.len);
+    try t.expectEqual(30, r[0].integer); // moved down to stack[0..2]
+    try t.expectEqual(40, r[1].integer);
+}
+
 test "no frameless execution" {
     const t = @import("std").testing;
 
@@ -721,6 +784,7 @@ pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
     const max_operands = @import("std").math.cast(u16, stack.len) orelse
         return error.TestStackTooLarge;
     try vm.pushFrame(0, max_operands, 0, 0, 0);
+    vm.state = .running;
     return vm;
 }
 

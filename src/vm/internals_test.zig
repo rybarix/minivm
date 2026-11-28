@@ -146,7 +146,7 @@ test "vm traps are terminal" {
     stack[0] = .{ .integer = 1 };
     vm.sp = 1;
     try t.expectError(VmTrapError.TypeMismatch, vm.single());
-    try t.expect(vm.trapped);
+    try t.expectEqual(.trapped, vm.state);
 
     // The next instruction is a valid nop, but the VM must refuse to run it.
     const ip_after_trap = vm.ip;
@@ -202,7 +202,7 @@ test "vm integer arithmetic edges" {
             try t.expectEqual(expected, stack[0].integer);
         } else {
             try t.expectError(VmTrapError.ArithmeticError, vm.single());
-            try t.expect(vm.trapped);
+            try t.expectEqual(.trapped, vm.state);
         }
     }
 }
@@ -221,11 +221,11 @@ test "vm does nothing after halt" {
     // Executing again would trap IllegalIp.
     vm.program = .{ .code = &.{halt} };
     try vm.single();
-    try t.expect(vm.halted);
+    try t.expectEqual(.finished, vm.state);
 
     try vm.single();
     try t.expectEqual(1, vm.ip);
-    try t.expect(!vm.trapped);
+    try t.expectEqual(.finished, vm.state); // still finished, not trapped
 }
 
 test "vm call sets up the callee frame" {
@@ -436,13 +436,6 @@ test "vm ret traps" {
             .results = 3,
             .expected = VmTrapError.StackOverflow,
         },
-        .{
-            .name = "ret from the outermost frame (until FINISHED exists)",
-            .program = .{ .code = &.{ret} },
-            .calls = 0,
-            .results = 0,
-            .expected = VmTrapError.FrameUnderflow,
-        },
     };
 
     // Traps are terminal, so every case gets a fresh VM.
@@ -465,4 +458,32 @@ test "vm ret traps" {
             return e;
         };
     }
+}
+
+test "vm halt inside a call finishes the run" {
+    const t = @import("std").testing;
+    var stack: [8]Value = undefined;
+    var frames: [4]Frame = undefined;
+
+    const vm: *Vm = try createTestVm(&stack, &frames);
+    defer destroyTestVm(vm);
+
+    const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
+    const halt: Instruction = .{ .simple = .{ .op = .halt } };
+
+    // | call 0 | halt (fn 0) |   fn 0 halts while two frames are live
+    vm.program = .{
+        .code = &.{ call0, halt },
+        .functions = &.{
+            .{ .entry_ip = 1, .arity = 0, .locals_count = 1, .max_operands = 1, .return_count = 1 },
+        },
+    };
+
+    try vm.single(); // call
+    try t.expectEqual(2, vm.fp);
+    try vm.single(); // halt
+
+    try t.expectEqual(.finished, vm.state);
+    try t.expectEqual(0, vm.fp); // all frames dropped
+    try t.expectEqual(0, vm.results().?.len); // halt has no results
 }
