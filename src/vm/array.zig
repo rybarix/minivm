@@ -40,6 +40,8 @@ const first_capacity = 4;
 
 /// A new empty array with room for `capacity` elements. All-zero memory is
 /// a valid empty array, so the object is valid before its storage exists.
+/// Not all-or-nothing: if the storage doesn't fit, the object block stays
+/// allocated. Harmless while traps are terminal (the run ends anyway).
 pub fn new(heap: *Heap, capacity: u32) ArrayError!Ref {
     const ref = try heap.alloc(.array, @sizeOf(ArrayObject));
     if (capacity > 0) {
@@ -72,18 +74,21 @@ pub fn set(heap: *const Heap, ref: Ref, index: i64, value: Value) ArrayError!voi
 /// (HeapExhausted, TypeMismatch) leaves the array unchanged.
 pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
     const slot = try Slot.encode(value);
-    var obj = try object(heap, ref);
+    const obj = try object(heap, ref);
 
     if (obj.len == obj.cap) {
+        // Checked before allocating, against the current top: the old
+        // storage then ends at or below where the new block starts, so the
+        // copy can't alias. Checked after, a corrupted storage ref could
+        // name the new block itself. The alloc only writes above the old
+        // top, so `obj` and `old_slots` stay valid across it.
+        const old_slots = try slots(heap, obj);
         const new_cap: u64 = if (obj.cap == 0) first_capacity else @as(u64, obj.cap) * 2;
         const storage = try allocStorage(heap, std.math.cast(u32, new_cap) orelse
             return ArrayError.HeapExhausted);
 
-        // Re-read after allocating: objects never move, but the array is
-        // looked up again rather than trusting a pointer across an alloc.
-        obj = try object(heap, ref);
         const new_slots = try storageSlots(heap, storage.offset(), @intCast(new_cap));
-        @memcpy(new_slots[0..obj.len], (try slots(heap, obj))[0..obj.len]);
+        @memcpy(new_slots[0..obj.len], old_slots[0..obj.len]);
         obj.storage = storage.offset();
         obj.cap = @intCast(new_cap);
     }
@@ -100,7 +105,8 @@ pub fn pop(heap: *const Heap, ref: Ref) ArrayError!Value {
     const s = try slots(heap, obj);
     const value = try s[obj.len - 1].decode();
     // Not observable (only 0..len is ever read, and the GC will trace only
-    // 0..len), but no stale ref is left lying in memory.
+    // 0..len); it just keeps the live storage tidy. Storage abandoned by a
+    // grow still holds old elements, refs included, until the GC frees it.
     s[obj.len - 1] = .{ .tag = Slot.nil, .payload = 0 };
     obj.len -= 1;
     return value;

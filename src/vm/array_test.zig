@@ -103,3 +103,21 @@ test "array refuses refs and objects that aren't valid arrays" {
     std.mem.writeInt(u32, bytes[0..4], 3, .little); // len
     try t.expectError(ArrayError.IllegalRef, array.get(&heap, a, 0));
 }
+
+test "array push checks the old storage before growing" {
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var heap = Heap.init(&memory);
+
+    const a = try array.new(&heap, 1);
+    try array.push(&heap, a, int(7)); // full: the next push grows
+
+    // A corrupted storage ref pointing where the grown storage will land.
+    // Checked after the alloc it would pass, and the copy would alias.
+    const bytes = try heap.payload(a);
+    std.mem.writeInt(u32, bytes[8..12], heap.top + heap_mod.header_len, .little); // storage
+    const top = heap.top;
+
+    try t.expectError(ArrayError.IllegalRef, array.push(&heap, a, int(8)));
+    try t.expectEqual(top, heap.top); // rejected before allocating
+    try t.expectEqual(1, try array.len(&heap, a));
+}

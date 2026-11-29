@@ -33,6 +33,7 @@ const k1: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 1 } };
 const k2: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 2 } };
 const k3: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 3 } };
 const k4: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 4 } };
+const k5: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 5 } };
 const call0: Instruction = .{ .unsig = .{ .op = .call, .imm = 0 } };
 const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
 const call2: Instruction = .{ .unsig = .{ .op = .call, .imm = 2 } };
@@ -806,6 +807,10 @@ test "vm comparisons" {
 // --- arrays ---
 
 const array_len: Instruction = .{ .simple = .{ .op = .array_len } };
+const array_get: Instruction = .{ .simple = .{ .op = .array_get } };
+const array_set: Instruction = .{ .simple = .{ .op = .array_set } };
+const array_push: Instruction = .{ .simple = .{ .op = .array_push } };
+const array_pop: Instruction = .{ .simple = .{ .op = .array_pop } };
 
 fn arrayNew(capacity: u24) Instruction {
     return .{ .unsig = .{ .op = .array_new, .imm = capacity } };
@@ -913,4 +918,106 @@ test "vm entry function can't return an array" {
             .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
         },
     }, &.{}, VmTrapError.NonScalarResult);
+}
+
+/// Constants for the array element tests: two elements, two indexes and
+/// a replacement value.
+const array_constants = [_]Value{
+    .{ .integer = 10 }, // k0
+    .{ .integer = 20 }, // k1
+    .{ .integer = 0 }, // k2
+    .{ .integer = 1 }, // k3
+    .{ .integer = 99 }, // k4
+};
+
+/// local 0 = [10, 20], built with a temp local the way a compiler would.
+const two_elements = [_]Instruction{ arrayNew(0), st0, ld0, k0, array_push, ld0, k1, array_push };
+
+test "vm array get, set, push and pop" {
+    const eq: Instruction = .{ .simple = .{ .op = .eq } };
+
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: []const Value,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "push appends in order",
+            .code = &(two_elements ++ [_]Instruction{ ld0, k2, array_get, ld0, k3, array_get, ld0, array_len, ret }),
+            .expected = &.{ .{ .integer = 10 }, .{ .integer = 20 }, .{ .integer = 2 } },
+        },
+        .{
+            .name = "set replaces an element",
+            .code = &(two_elements ++ [_]Instruction{ ld0, k3, k4, array_set, ld0, k3, array_get, ret }),
+            .expected = &.{.{ .integer = 99 }},
+        },
+        .{
+            .name = "pop removes the last element",
+            .code = &(two_elements ++ [_]Instruction{ ld0, array_pop, ld0, array_len, ret }),
+            .expected = &.{ .{ .integer = 20 }, .{ .integer = 1 } },
+        },
+        .{
+            .name = "an array holds another array",
+            // local 1 = [], pushed into local 0; reading it back yields
+            // the same array.
+            .code = &(two_elements ++ [_]Instruction{ arrayNew(0), st1, ld0, ld1, array_push, ld0, array_pop, ld1, eq, ret }),
+            .expected = &.{.{ .boolean = true }},
+        },
+    };
+
+    for (cases) |case| {
+        expectRun(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 2, .max_operands = 3, .return_count = @intCast(case.expected.len) },
+            },
+            .constants = &array_constants,
+        }, &.{}, case.expected) catch |e| return failed(case.name, e);
+    }
+}
+
+test "vm array get, set, push and pop traps" {
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "get past the end",
+            .code = &(two_elements ++ [_]Instruction{ ld0, k0, array_get }), // index 10
+            .expected = VmTrapError.IndexOutOfBounds,
+        },
+        .{
+            .name = "set past the end",
+            .code = &(two_elements ++ [_]Instruction{ ld0, k0, k4, array_set }),
+            .expected = VmTrapError.IndexOutOfBounds,
+        },
+        .{
+            .name = "pop from an empty array",
+            .code = &.{ arrayNew(4), array_pop },
+            .expected = VmTrapError.IndexOutOfBounds,
+        },
+        .{
+            .name = "a float index isn't truncated",
+            .code = &(two_elements ++ [_]Instruction{ ld0, k5, array_get }),
+            .expected = VmTrapError.TypeMismatch,
+        },
+        .{
+            .name = "push onto a non-array",
+            .code = &.{ k0, k1, array_push },
+            .expected = VmTrapError.TypeMismatch,
+        },
+    };
+
+    for (cases) |case| {
+        expectTrap(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 2, .max_operands = 3, .return_count = 0 },
+            },
+            .constants = &(array_constants ++ [_]Value{.{ .float = 0.0 }}), // k5
+        }, &.{}, case.expected) catch |e| return failed(case.name, e);
+    }
 }

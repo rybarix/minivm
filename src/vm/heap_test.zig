@@ -70,24 +70,26 @@ test "heap rejects refs that don't point at a block" {
     try t.expectError(HeapError.IllegalRef, heap.payload(refAt(a.offset() + 8)));
 }
 
-/// Writes a fake header (len, kind byte, marked byte) at the start of
-/// `ref`'s payload, so `ref + header_len` reads it as a header.
-fn forgeHeader(heap: *Heap, ref: Ref, len: u32, kind: u8, marked: u8) !void {
+/// Writes a fake header (len, kind byte, marked byte, reserved) at the
+/// start of `ref`'s payload, so `ref + header_len` reads it as a header.
+fn forgeHeader(heap: *Heap, ref: Ref, len: u32, kind: u8, marked: u8, reserved: u16) !void {
     const bytes = try heap.payload(ref);
     std.mem.writeInt(u32, bytes[0..4], len, .little);
     bytes[4] = kind;
     bytes[5] = marked;
+    std.mem.writeInt(u16, bytes[6..8], reserved, .little);
 }
 
 test "heap rejects forged headers it can detect" {
     // A ref into the middle of a block reads guest-writable payload as a
     // header. Header bytes that no real header can have must be rejected,
     // never loaded as an enum or bool (UB in ReleaseFast).
-    const TestCase = struct { name: []const u8, len: u32, kind: u8, marked: u8 };
+    const TestCase = struct { name: []const u8, len: u32, kind: u8, marked: u8, reserved: u16 = 0 };
     const cases = [_]TestCase{
         .{ .name = "unknown kind", .len = 16, .kind = 7, .marked = 0 },
         .{ .name = "marked is not 0 or 1", .len = 16, .kind = 1, .marked = 2 },
         .{ .name = "length not a multiple of 8", .len = 12, .kind = 1, .marked = 0 },
+        .{ .name = "reserved is not 0", .len = 16, .kind = 1, .marked = 0, .reserved = 1 },
     };
 
     for (cases) |case| {
@@ -95,7 +97,7 @@ test "heap rejects forged headers it can detect" {
         var heap = Heap.init(&memory);
         const a = try heap.alloc(.values, 24);
 
-        try forgeHeader(&heap, a, case.len, case.kind, case.marked);
+        try forgeHeader(&heap, a, case.len, case.kind, case.marked, case.reserved);
         t.expectError(HeapError.IllegalRef, heap.payload(refAt(a.offset() + 8))) catch |e| {
             std.debug.print("case: {s}\n", .{case.name});
             return e;

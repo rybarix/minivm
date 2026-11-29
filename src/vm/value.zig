@@ -116,8 +116,9 @@ pub const Slot = extern struct {
     }
 
     pub fn decode(slot: Slot) SlotError!Value {
+        if (!std.mem.allEqual(u8, &slot._reserved, 0)) return SlotError.IllegalRef;
         return switch (slot.tag) {
-            nil => Value.nilValue(),
+            nil => if (slot.payload == 0) Value.nilValue() else SlotError.IllegalRef,
             integer => .{ .integer = @bitCast(slot.payload) },
             float => .{ .float = @bitCast(slot.payload) },
             boolean => switch (slot.payload) {

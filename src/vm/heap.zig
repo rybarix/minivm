@@ -119,7 +119,7 @@ pub const Heap = struct {
             .array, .values => {},
             _ => return HeapError.IllegalRef,
         }
-        if (h.marked > 1) return HeapError.IllegalRef;
+        if (h.marked > 1 or h._reserved != 0) return HeapError.IllegalRef;
         return h;
     }
 

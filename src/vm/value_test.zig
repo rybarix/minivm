@@ -35,6 +35,8 @@ test "slot rejects bytes no encoded value can have" {
         .{ .tag = 99, .payload = 0 }, // unknown tag
         .{ .tag = Slot.boolean, .payload = 2 }, // a bool that isn't 0 or 1
         .{ .tag = Slot.array, .payload = @as(u64, std.math.maxInt(u32)) + 1 }, // ref beyond u32
+        .{ .tag = Slot.nil, .payload = 1 }, // a nil carrying a payload
+        .{ .tag = Slot.integer, ._reserved = .{ 0, 0, 0, 1, 0, 0, 0 }, .payload = 0 }, // reserved bytes set
     };
     for (cases) |slot| try t.expectError(SlotError.IllegalRef, slot.decode());
 }
