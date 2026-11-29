@@ -8,7 +8,7 @@ const Opcode = enum(u8) {
     mul = 0x4,
     div = 0x5,
     mod = 0x6,
-    badd = 0x7,
+    band = 0x7,
     bor = 0x8,
     bxor = 0x9,
     goto = 0xa,
@@ -24,6 +24,9 @@ const Opcode = enum(u8) {
     le = 0x14,
     gt = 0x15,
     ge = 0x16,
+    /// Opcodes come from untrusted bytes: any other value is a valid enum
+    /// value (not UB) and traps with IllegalInstruction.
+    _,
 };
 
 pub const Instruction = packed union {
@@ -122,8 +125,10 @@ const BinaryOp = enum {
     sub,
     mul,
     div,
+    mod,
     bin_and,
     bin_or,
+    bin_xor,
 };
 
 /// Unwraps the result of @addWithOverflow & co. Overflow traps.
@@ -134,7 +139,9 @@ fn noOverflow(result: struct { i64, u1 }) VmTrapError!i64 {
 
 /// Integer ops never rely on Zig safety checks: overflow, division by zero
 /// and minInt / -1 are checked explicitly and trap in every build mode.
+/// div and mod truncate (like Go): a == (a / b) * b + a % b.
 /// Float ops follow IEEE 754 (inf / NaN), which is defined behaviour.
+/// mod and bitwise ops are integer-only.
 fn executeBinary(
     stack: *OperandStack,
     comptime op: BinaryOp,
@@ -155,8 +162,16 @@ fn executeBinary(
                             return VmTrapError.ArithmeticError;
                         break :blk @divTrunc(a, b);
                     },
+                    .mod => blk: {
+                        if (b == 0) return VmTrapError.ArithmeticError;
+                        // minInt % -1 is 0 and doesn't overflow, but the CPU
+                        // instruction faults on it (and LLVM calls it UB).
+                        if (b == -1) break :blk 0;
+                        break :blk @rem(a, b);
+                    },
                     .bin_and => a & b,
                     .bin_or => a | b,
+                    .bin_xor => a ^ b,
                 },
             },
             else => return VmTrapError.TypeMismatch,
@@ -168,8 +183,10 @@ fn executeBinary(
                     .sub => a - b,
                     .mul => a * b,
                     .div => a / b,
+                    .mod,
                     .bin_and,
                     .bin_or,
+                    .bin_xor,
                     => return VmTrapError.TypeMismatch,
                 },
             },
@@ -677,6 +694,10 @@ pub const Vm = struct {
             .sub => return try vm.handleBinary(.sub),
             .mul => return try vm.handleBinary(.mul),
             .div => return try vm.handleBinary(.div),
+            .mod => return try vm.handleBinary(.mod),
+            .band => return try vm.handleBinary(.bin_and),
+            .bor => return try vm.handleBinary(.bin_or),
+            .bxor => return try vm.handleBinary(.bin_xor),
             .eq => return try vm.handleCompare(.eq),
             .ne => return try vm.handleCompare(.ne),
             .lt => return try vm.handleCompare(.lt),
@@ -690,7 +711,7 @@ pub const Vm = struct {
             .push_const => return try vm.handlePushConst(instr.unsig.imm),
             .load_local => return try vm.handleLoadLocal(instr.unsig.imm),
             .store_local => return try vm.handleStoreLocal(instr.unsig.imm),
-            else => return VmTrapError.IllegalInstruction,
+            _ => return VmTrapError.IllegalInstruction,
         }
     }
 };

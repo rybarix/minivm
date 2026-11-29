@@ -164,6 +164,7 @@ test "vm integer arithmetic edges" {
     const sub: Instruction = .{ .simple = .{ .op = .sub } };
     const mul: Instruction = .{ .simple = .{ .op = .mul } };
     const div: Instruction = .{ .simple = .{ .op = .div } };
+    const mod: Instruction = .{ .simple = .{ .op = .mod } };
 
     const TestCase = struct {
         instr: Instruction,
@@ -182,6 +183,11 @@ test "vm integer arithmetic edges" {
         .{ .instr = div, .lhs = min, .rhs = 1, .expected = min },
         .{ .instr = div, .lhs = min, .rhs = -1, .expected = null },
         .{ .instr = div, .lhs = 1, .rhs = 0, .expected = null },
+        // mod truncates: the sign follows the dividend.
+        .{ .instr = mod, .lhs = -7, .rhs = 3, .expected = -1 },
+        .{ .instr = mod, .lhs = 7, .rhs = -3, .expected = 1 },
+        .{ .instr = mod, .lhs = min, .rhs = -1, .expected = 0 },
+        .{ .instr = mod, .lhs = 1, .rhs = 0, .expected = null },
     };
 
     // Traps are terminal, so every case gets a fresh VM.
@@ -854,4 +860,71 @@ test "vm comparison drives if_false_goto" {
         try t.expectEqual(1, r.len);
         try t.expectEqual(case[2], r[0].integer);
     }
+}
+
+test "vm bitwise ops and integer-only traps" {
+    const t = @import("std").testing;
+
+    const mod: Instruction = .{ .simple = .{ .op = .mod } };
+    const band: Instruction = .{ .simple = .{ .op = .band } };
+    const bor: Instruction = .{ .simple = .{ .op = .bor } };
+    const bxor: Instruction = .{ .simple = .{ .op = .bxor } };
+    const ld0: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 0 } };
+    const ld1: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 1 } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+
+    const TestCase = struct {
+        instr: Instruction,
+        lhs: Value,
+        rhs: Value,
+        expected: ?i64, // null = must trap with TypeMismatch
+    };
+    const cases = [_]TestCase{
+        .{ .instr = band, .lhs = .{ .integer = 0b1100 }, .rhs = .{ .integer = 0b1010 }, .expected = 0b1000 },
+        .{ .instr = bor, .lhs = .{ .integer = 0b1100 }, .rhs = .{ .integer = 0b1010 }, .expected = 0b1110 },
+        .{ .instr = bxor, .lhs = .{ .integer = 0b1100 }, .rhs = .{ .integer = 0b1010 }, .expected = 0b0110 },
+        // Two's complement: x ^ -1 is bitwise not.
+        .{ .instr = bxor, .lhs = .{ .integer = 5 }, .rhs = .{ .integer = -1 }, .expected = -6 },
+        .{ .instr = mod, .lhs = .{ .float = 5.5 }, .rhs = .{ .float = 2.0 }, .expected = null },
+        .{ .instr = band, .lhs = .{ .float = 1.0 }, .rhs = .{ .float = 1.0 }, .expected = null },
+        .{ .instr = bor, .lhs = .{ .boolean = true }, .rhs = .{ .boolean = false }, .expected = null },
+        .{ .instr = bxor, .lhs = .{ .integer = 1 }, .rhs = .{ .float = 1.0 }, .expected = null },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = .{
+            .code = &.{ ld0, ld1, case.instr, ret },
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+            },
+        } };
+
+        if (case.expected) |expected| {
+            try vm.run(0, &.{ case.lhs, case.rhs });
+            const r = vm.results().?;
+            try t.expectEqual(1, r.len);
+            try t.expectEqual(expected, r[0].integer);
+        } else {
+            try t.expectError(VmTrapError.TypeMismatch, vm.run(0, &.{ case.lhs, case.rhs }));
+            try t.expectEqual(.trapped, vm.state);
+        }
+    }
+}
+
+test "vm unknown opcode traps" {
+    const t = @import("std").testing;
+
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = .{
+        .code = &.{.{ .raw = 0xFF }}, // opcode byte 0xFF, not in the enum
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+        },
+    } };
+
+    try t.expectError(VmTrapError.IllegalInstruction, vm.run(0, &.{}));
+    try t.expectEqual(.trapped, vm.state);
 }
