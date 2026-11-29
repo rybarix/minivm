@@ -11,3 +11,9 @@ pub fn create() ?*Vm {
 pub fn destroy(vm: *Vm) void {
     std.heap.page_allocator.destroy(vm);
 }
+
+test {
+    _ = @import("internals.zig");
+    _ = @import("internals_test.zig");
+    _ = @import("value.zig");
+}

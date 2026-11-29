@@ -156,8 +156,15 @@ pub fn build(b: *std.Build) void {
     // Creates an executable that will run `test` blocks from the provided module.
     // Here `mod` needs to define a target, which is why earlier we made sure to
     // set the releative field.
+    // Own module so the tests honour -Doptimize (`mod` leaves optimize to
+    // its consumers). Guest behaviour must not depend on the build mode, so
+    // run them with -Doptimize=ReleaseFast too.
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
     });
 
     // A run step that will run the test executable.
