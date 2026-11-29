@@ -34,6 +34,8 @@ const Opcode = enum(u8) {
     array_set = 0x1a,
     array_push = 0x1b,
     array_pop = 0x1c,
+    dup = 0x1d,
+    drop = 0x1e,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -725,6 +727,22 @@ pub const Vm = struct {
         vm.ip = callee.entry_ip;
     }
 
+    /// `[a]` -> `[a, a]`.
+    fn handleDup(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        try ops.push(try ops.peek());
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// `[a]` -> nothing.
+    fn handleDrop(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        _ = try ops.pop();
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
     /// Pushes a new empty array with room for `capacity` elements.
     fn handleArrayNew(vm: *Vm, capacity: u24) VmTrapError!void {
         const frame = try vm.activeFrame();
@@ -863,6 +881,8 @@ pub const Vm = struct {
             .array_set => return try vm.handleArraySet(),
             .array_push => return try vm.handleArrayPush(),
             .array_pop => return try vm.handleArrayPop(),
+            .dup => return try vm.handleDup(),
+            .drop => return try vm.handleDrop(),
             _ => return VmTrapError.IllegalInstruction,
         }
     }

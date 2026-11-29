@@ -1021,3 +1021,69 @@ test "vm array get, set, push and pop traps" {
         }, &.{}, case.expected) catch |e| return failed(case.name, e);
     }
 }
+
+// --- stack ---
+
+const dup: Instruction = .{ .simple = .{ .op = .dup } };
+const drop: Instruction = .{ .simple = .{ .op = .drop } };
+
+test "vm dup and drop" {
+    const add: Instruction = .{ .simple = .{ .op = .add } };
+
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: Value,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "dup copies the top",
+            .code = &.{ k0, dup, add, ret }, // 10 + 10
+            .expected = .{ .integer = 20 },
+        },
+        .{
+            .name = "drop discards the top",
+            .code = &.{ k0, k1, drop, ret },
+            .expected = .{ .integer = 10 },
+        },
+        .{
+            .name = "array literal [10, 20] built with dup",
+            .code = &.{ arrayNew(2), dup, k0, array_push, dup, k1, array_push, k3, array_get, ret },
+            .expected = .{ .integer = 20 },
+        },
+    };
+
+    for (cases) |case| {
+        expectRun(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 },
+            },
+            .constants = &array_constants,
+        }, &.{}, &.{case.expected}) catch |e| return failed(case.name, e);
+    }
+}
+
+test "vm dup and drop traps" {
+    // Room for two operands.
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{ .name = "dup on an empty stack", .code = &.{dup}, .expected = VmTrapError.StackUnderflow },
+        .{ .name = "dup on a full stack", .code = &.{ k0, k0, dup }, .expected = VmTrapError.StackOverflow },
+        .{ .name = "drop on an empty stack", .code = &.{drop}, .expected = VmTrapError.StackUnderflow },
+    };
+
+    for (cases) |case| {
+        expectTrap(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 0 },
+            },
+            .constants = &.{.{ .integer = 1 }},
+        }, &.{}, case.expected) catch |e| return failed(case.name, e);
+    }
+}
