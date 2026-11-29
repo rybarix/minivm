@@ -1,10 +1,12 @@
 const std = @import("std");
-const Vm = @import("./internals.zig").Vm;
+pub const Vm = @import("./internals.zig").Vm;
 
+/// Placeholder until `create(buffer, bytecode)`: a VM with no stack, no
+/// frames and an empty program. A run fails cleanly, since nothing fits.
 pub fn create() ?*Vm {
     const allocator = std.heap.page_allocator;
     const vm = allocator.create(Vm) catch return null;
-    vm.* = .{};
+    vm.* = .{ .stack = &.{}, .frames = &.{} };
     return vm;
 }
 
