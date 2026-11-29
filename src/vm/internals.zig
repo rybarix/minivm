@@ -505,7 +505,7 @@ pub const Vm = struct {
         vm.ip = entry.entry_ip;
         vm.state = .running;
 
-        while (vm.state == .running) try vm.single();
+        try vm.execute();
     }
 
     /// The entry function's results once the run has finished, null before.
@@ -660,25 +660,15 @@ pub const Vm = struct {
         }
     }
 
-    /// Executes one instruction. Traps are terminal: the first error marks
-    /// the VM as trapped and every later call returns `Trapped`.
-    /// After `halt` it does nothing
-    /// On a READY VM there is no run to step: IllegalFrameState, and the VM
-    /// stays READY. Use `run` to start a run.
-    /// TODO: make private once tests can run whole programs through `run`
-    /// (needs push/load_local).
-    pub fn single(vm: *Vm) VmTrapError!void {
-        switch (vm.state) {
-            .trapped => return VmTrapError.Trapped,
-            .finished => return,
-            .ready => return VmTrapError.IllegalFrameState,
-            .running => {},
+    /// Executes instructions until the run finishes or traps. Traps are
+    /// terminal: the first error marks the VM as trapped.
+    fn execute(vm: *Vm) VmTrapError!void {
+        while (vm.state == .running) {
+            vm.step() catch |err| {
+                vm.state = .trapped;
+                return err;
+            };
         }
-
-        vm.step() catch |err| {
-            vm.state = .trapped;
-            return err;
-        };
     }
 
     fn step(vm: *Vm) VmTrapError!void {
@@ -796,7 +786,7 @@ test "vm opcodes" {
         const add: Instruction = .{ .simple = .{ .op = case.op } };
 
         vm.program = .{ .code = &.{add} };
-        try vm.single();
+        try vm.step();
 
         try t.expectEqual(case.expected, stack[0].integer);
         try t.expectEqual(1, vm.sp);
@@ -825,7 +815,7 @@ test "vm goto" {
 
     vm.ip = 4;
     vm.program = .{ .code = &.{ i, i, i, i, inst, i, i, i, i } };
-    try vm.single(); // execute goto.
+    try vm.step(); // execute goto.
     try t.expectEqual(5, vm.ip); // we jump 0 forward
 
 }
@@ -905,7 +895,7 @@ test "ret from the entry frame finishes the run" {
     vm.sp = 3;
 
     try t.expect(vm.results() == null); // not finished yet
-    try vm.single();
+    try vm.step();
 
     try t.expectEqual(.finished, vm.state);
     try t.expectEqual(0, vm.fp);
@@ -915,7 +905,7 @@ test "ret from the entry frame finishes the run" {
     try t.expectEqual(40, r[1].integer);
 }
 
-test "no frameless execution" {
+test "handlers never run without a frame" {
     const t = @import("std").testing;
 
     var stack: [4]Value = undefined;
@@ -927,8 +917,7 @@ test "no frameless execution" {
     vm.sp = 2;
     vm.program = .{ .code = &.{.{ .simple = .{ .op = .add } }} };
 
-    try t.expectError(VmTrapError.IllegalFrameState, vm.single());
-    try t.expectEqual(.ready, vm.state); // rejected, not trapped
+    try t.expectError(VmTrapError.IllegalFrameState, vm.step());
 }
 
 test "raw frames" {
@@ -960,7 +949,7 @@ test "raw frames" {
 
 /// Test VMs start inside a root frame whose operand area spans the whole
 /// stack, the way the entry function will.
-pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
+fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
     const allocator = @import("std").heap.page_allocator;
 
     const vm = try allocator.create(Vm);
@@ -976,7 +965,7 @@ pub fn createTestVm(stack: []Value, frames: []Frame) !*Vm {
     return vm;
 }
 
-pub fn destroyTestVm(vm: *Vm) void {
+fn destroyTestVm(vm: *Vm) void {
     const allocator = @import("std").heap.page_allocator;
     allocator.destroy(vm);
 }
