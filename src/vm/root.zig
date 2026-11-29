@@ -18,4 +18,9 @@ test {
     _ = @import("internals.zig");
     _ = @import("internals_test.zig");
     _ = @import("value.zig");
+    _ = @import("heap.zig");
+    _ = @import("heap_test.zig");
+    _ = @import("value_test.zig");
+    _ = @import("array.zig");
+    _ = @import("array_test.zig");
 }

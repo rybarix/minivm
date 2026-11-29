@@ -1,4 +1,5 @@
 const std = @import("std");
+const Ref = @import("./heap.zig").Ref;
 
 pub const String = struct {
     bytes: []const u8,
@@ -38,8 +39,6 @@ pub const HashMap = std.HashMap(
     std.hash_map.default_max_load_percentage,
 );
 
-pub const Array = std.ArrayList(Value);
-
 pub const Value = union(enum) {
     nil: void,
     integer: i64,
@@ -47,7 +46,8 @@ pub const Value = union(enum) {
     boolean: bool,
     string: String,
     hashmap: *HashMap,
-    array: *Array,
+    /// An array object in the VM heap.
+    array: Ref,
 
     pub fn nilValue() Value {
         return .{ .nil = {} };
@@ -68,10 +68,73 @@ pub const Value = union(enum) {
                 .boolean => |b| a == b,
                 else => false,
             },
+            // Identity: the same array object, not equal contents.
+            .array => |a| switch (rhs) {
+                .array => |b| a == b,
+                else => false,
+            },
             else => false,
         };
     }
 };
+
+pub const SlotError = error{
+    /// Bytes that no encoded Value can have. Heap memory is VM-internal,
+    /// so this means a VM bug, caught before it becomes UB.
+    IllegalRef,
+    /// The value can't be stored in the heap (the old host-allocated
+    /// string/hashmap; the guest can't produce them).
+    TypeMismatch,
+};
+
+/// A Value as it sits in heap memory (e.g. an array element).
+/// A Zig `union(enum)` has no defined layout, and loading one from bytes it
+/// didn't write is UB. A Slot has a fixed layout and every bit pattern is a
+/// valid Slot; `decode` checks the contents explicitly.
+/// All-zero bytes are nil, so zeroed heap memory is a run of nils.
+pub const Slot = extern struct {
+    tag: u8,
+    _reserved: [7]u8 = @splat(0),
+    /// The integer's or float's bits, 0/1 for a boolean, a ref's offset.
+    payload: u64,
+
+    pub const nil = 0;
+    pub const integer = 1;
+    pub const float = 2;
+    pub const boolean = 3;
+    pub const array = 4;
+
+    pub fn encode(value: Value) SlotError!Slot {
+        return switch (value) {
+            .nil => .{ .tag = nil, .payload = 0 },
+            .integer => |i| .{ .tag = integer, .payload = @bitCast(i) },
+            .float => |f| .{ .tag = float, .payload = @bitCast(f) },
+            .boolean => |b| .{ .tag = boolean, .payload = @intFromBool(b) },
+            .array => |r| .{ .tag = array, .payload = r.offset() },
+            .string, .hashmap => SlotError.TypeMismatch,
+        };
+    }
+
+    pub fn decode(slot: Slot) SlotError!Value {
+        return switch (slot.tag) {
+            nil => Value.nilValue(),
+            integer => .{ .integer = @bitCast(slot.payload) },
+            float => .{ .float = @bitCast(slot.payload) },
+            boolean => switch (slot.payload) {
+                0 => .{ .boolean = false },
+                1 => .{ .boolean = true },
+                else => SlotError.IllegalRef,
+            },
+            array => .{ .array = @fromBackingInt(@intCast(std.math.cast(u32, slot.payload) orelse
+                return SlotError.IllegalRef)) },
+            else => SlotError.IllegalRef,
+        };
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Slot) == 16);
+}
 
 fn integerValue(raw: i64) Value {
     return .{ .integer = raw };
@@ -123,49 +186,6 @@ fn hasHashMap(map: *const HashMap, key: String) bool {
     return map.contains(key);
 }
 
-pub fn createArray(allocator: std.mem.Allocator) !*Array {
-    const array = try allocator.create(Array);
-    array.* = .empty;
-    return array;
-}
-
-pub fn destroyArray(
-    allocator: std.mem.Allocator,
-    array: *Array,
-) void {
-    array.deinit(allocator);
-    allocator.destroy(array);
-}
-
-pub fn appendArray(
-    allocator: std.mem.Allocator,
-    array: *Array,
-    value: Value,
-) std.mem.Allocator.Error!void {
-    try array.append(allocator, value);
-}
-
-pub fn popArray(array: *Array) ?Value {
-    return array.pop();
-}
-
-pub fn setArray(
-    array: *Array,
-    index: usize,
-    value: Value,
-) error{IndexOutOfBounds}!void {
-    if (index >= array.items.len) return error.IndexOutOfBounds;
-    array.items[index] = value;
-}
-
-pub fn getArray(
-    array: *const Array,
-    index: usize,
-) error{IndexOutOfBounds}!Value {
-    if (index >= array.items.len) return error.IndexOutOfBounds;
-    return array.items[index];
-}
-
 test "map finds a string key by content" {
     const allocator = std.testing.allocator;
 
@@ -214,29 +234,4 @@ test "nested map" {
     const actual = nested.get(nestedKey).?.string;
 
     try std.testing.expectEqualDeep(val, actual);
-}
-
-test "arrays multi item type" {
-    const allocator = std.testing.allocator;
-
-    const array = try createArray(allocator);
-    defer destroyArray(allocator, array);
-
-    const v1 = integerValue(10);
-    const v2 = floatValue(10.1);
-    const v3 = booleanValue(true);
-
-    try appendArray(allocator, array, v1);
-    try appendArray(allocator, array, v2);
-    try appendArray(allocator, array, v3);
-
-    const p1 = popArray(array); // pops last v3
-    try std.testing.expect(p1.?.boolean == v3.boolean);
-    const p2 = popArray(array); // pops last v2
-    try std.testing.expect(p2.?.float == v2.float);
-    const p3 = try getArray(array, 0);
-    try std.testing.expect(p3.integer == v1.integer);
-    try setArray(array, 0, integerValue(12));
-    const p4 = try getArray(array, 0);
-    try std.testing.expect(p4.integer == integerValue(12).integer);
 }

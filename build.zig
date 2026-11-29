@@ -183,9 +183,20 @@ pub fn build(b: *std.Build) void {
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
+    // minivm embeds into 32-bit hosts too (e.g. wasm32): the tests must at
+    // least compile there, where usize is 32 bits.
+    const tests_32bit = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+            .optimize = optimize,
+        }),
+    });
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&tests_32bit.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

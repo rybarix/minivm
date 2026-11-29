@@ -221,9 +221,13 @@ test "vm unknown opcode traps" {
 }
 
 test "loadProgram rejects malformed programs" {
-    // Never read: loadProgram rejects it on length alone.
-    const one = [_]Instruction{nop};
-    const too_long = @as([*]const Instruction, &one)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    // Only a 64-bit usize can describe code longer than the u32 ip reaches.
+    if (@sizeOf(usize) > 4) {
+        // Never read: loadProgram rejects it on length alone.
+        const one = [_]Instruction{nop};
+        const too_long = @as([*]const Instruction, &one)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+        try t.expectError(LoadError.ProgramTooLarge, loadProgram(.{ .code = too_long }));
+    }
 
     const TestCase = struct {
         name: []const u8,
@@ -231,11 +235,6 @@ test "loadProgram rejects malformed programs" {
         expected: LoadError,
     };
     const cases = [_]TestCase{
-        .{
-            .name = "code longer than the u32 ip can address",
-            .program = .{ .code = too_long },
-            .expected = LoadError.ProgramTooLarge,
-        },
         .{
             .name = "entry_ip at the end of the code",
             .program = .{
