@@ -15,6 +15,9 @@ const Opcode = enum(u8) {
     if_false_goto = 0xb,
     call = 0xc,
     ret = 0xd,
+    push_const = 0xe,
+    load_local = 0xf,
+    store_local = 0x10,
 };
 
 pub const Instruction = packed union {
@@ -37,6 +40,9 @@ pub const Program = struct {
     code: []const Instruction = &.{},
     /// Indexed by `call imm24`.
     functions: []const FnProto = &.{},
+    /// Indexed by `push_const imm24`. Scalars only for now; `push_const`
+    /// traps on anything else (a string here would carry a host pointer).
+    constants: []const Value = &.{},
 };
 
 /// One entry of the program's function table. Everything `call` needs to
@@ -254,6 +260,10 @@ pub const VmTrapError = error{
     IllegalJump,
     IllegalIp,
     IllegalFunction,
+    /// Constant index out of range, or the constant isn't a scalar.
+    IllegalConstant,
+    /// Local index outside the current frame's locals.
+    IllegalLocal,
     IllegalFrameState,
     ArithmeticError,
     StackOverflow,
@@ -507,6 +517,45 @@ pub const Vm = struct {
         vm.ip = try Vm.handleGotoBounds(code_len, vm.ip, offset);
     }
 
+    /// Pushes constant `index` from the program's constant pool.
+    fn handlePushConst(vm: *Vm, index: u24) VmTrapError!void {
+        if (index >= vm.program.constants.len) return VmTrapError.IllegalConstant;
+        const value = vm.program.constants[index];
+        if (!isScalar(value)) return VmTrapError.IllegalConstant;
+
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        try ops.push(value);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// Absolute stack index of local `index` in `frame`. Call after
+    /// `frameOperands(frame)`, which guarantees operand_base <= stack.len.
+    fn localSlot(frame: *const Frame, index: u24) VmTrapError!usize {
+        if (frame.base > frame.operand_base) return VmTrapError.IllegalFrameState;
+        const locals_count = frame.operand_base - frame.base;
+        if (index >= locals_count) return VmTrapError.IllegalLocal;
+        return frame.base + index; // < operand_base
+    }
+
+    /// Pushes local `index` onto the operand stack.
+    fn handleLoadLocal(vm: *Vm, index: u24) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const slot = try localSlot(frame, index);
+        try ops.push(vm.stack[slot]);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// Pops the top operand into local `index`.
+    fn handleStoreLocal(vm: *Vm, index: u24) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const slot = try localSlot(frame, index);
+        vm.stack[slot] = try ops.pop();
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
     /// Calls function `index` from the program's function table. Its
     /// arguments are the top `arity` values of the caller's operand stack;
     /// they become the callee's first locals.
@@ -577,6 +626,9 @@ pub const Vm = struct {
             .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
             .call => return try vm.handleCall(instr.unsig.imm),
             .ret => return try vm.popFrame(),
+            .push_const => return try vm.handlePushConst(instr.unsig.imm),
+            .load_local => return try vm.handleLoadLocal(instr.unsig.imm),
+            .store_local => return try vm.handleStoreLocal(instr.unsig.imm),
             else => return VmTrapError.IllegalInstruction,
         }
     }

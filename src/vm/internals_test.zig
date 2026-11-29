@@ -597,3 +597,163 @@ test "vm run reports a guest trap" {
     try t.expectEqual(.trapped, vm.state);
     try t.expect(vm.results() == null);
 }
+
+test "vm run computes with constants and locals" {
+    const t = @import("std").testing;
+
+    const ld0: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 0 } };
+    const ld1: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 1 } };
+    const st0: Instruction = .{ .unsig = .{ .op = .store_local, .imm = 0 } };
+    const k0: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 0 } };
+    const k1: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 1 } };
+    const add: Instruction = .{ .simple = .{ .op = .add } };
+    const mul: Instruction = .{ .simple = .{ .op = .mul } };
+    const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+
+    const TestCase = struct {
+        name: []const u8,
+        program: Program,
+        args: []const Value,
+        expected: Value,
+    };
+    const cases = [_]TestCase{
+        .{
+            // add(a, b) = a + b
+            .name = "arguments as locals",
+            .program = .{
+                .code = &.{ ld0, ld1, add, ret },
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+                },
+            },
+            .args = &.{ .{ .integer = 20 }, .{ .integer = 22 } },
+            .expected = .{ .integer = 42 },
+        },
+        .{
+            // main() = add(10, 32)
+            .name = "constants as arguments to a guest call",
+            .program = .{
+                .code = &.{ k0, k1, call1, ret, ld0, ld1, add, ret },
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 },
+                    .{ .entry_ip = 4, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+                },
+                .constants = &.{ .{ .integer = 10 }, .{ .integer = 32 } },
+            },
+            .args = &.{},
+            .expected = .{ .integer = 42 },
+        },
+        .{
+            // main() { x = 7; return x * x }
+            .name = "store then load a local",
+            .program = .{
+                .code = &.{ k0, st0, ld0, ld0, mul, ret },
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 2, .return_count = 1 },
+                },
+                .constants = &.{.{ .integer = 7 }},
+            },
+            .args = &.{},
+            .expected = .{ .integer = 49 },
+        },
+        .{
+            .name = "float constants",
+            .program = .{
+                .code = &.{ k0, k1, add, ret },
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 },
+                },
+                .constants = &.{ .{ .float = 1.5 }, .{ .float = 2.5 } },
+            },
+            .args = &.{},
+            .expected = .{ .float = 4.0 },
+        },
+    };
+
+    for (cases) |case| {
+        var stack: [16]Value = undefined;
+        var frames: [4]Frame = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = case.program };
+
+        vm.run(0, case.args) catch |e| {
+            @import("std").debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+        const r = vm.results().?;
+        try t.expectEqual(1, r.len);
+        try t.expect(r[0].equal(case.expected));
+    }
+}
+
+test "vm constants and locals traps" {
+    const t = @import("std").testing;
+
+    const k0: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 0 } };
+    const k3: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 3 } };
+    const ld1: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 1 } };
+    const st0: Instruction = .{ .unsig = .{ .op = .store_local, .imm = 0 } };
+
+    // Every case runs as an entry function with one local and room for
+    // one operand.
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        constants: []const Value,
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "constant index out of range",
+            .code = &.{k3},
+            .constants = &.{.{ .integer = 1 }},
+            .expected = VmTrapError.IllegalConstant,
+        },
+        .{
+            .name = "non-scalar constant",
+            .code = &.{k0},
+            .constants = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
+            .expected = VmTrapError.IllegalConstant,
+        },
+        .{
+            .name = "push beyond max_operands",
+            .code = &.{ k0, k0 },
+            .constants = &.{.{ .integer = 1 }},
+            .expected = VmTrapError.StackOverflow,
+        },
+        .{
+            .name = "load a local outside the frame",
+            .code = &.{ld1},
+            .constants = &.{},
+            .expected = VmTrapError.IllegalLocal,
+        },
+        .{
+            .name = "store with an empty operand stack",
+            .code = &.{st0},
+            .constants = &.{},
+            .expected = VmTrapError.StackUnderflow,
+        },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+        var vm = Vm{
+            .stack = &stack,
+            .frames = &frames,
+            .program = .{
+                .code = case.code,
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 1, .return_count = 0 },
+                },
+                .constants = case.constants,
+            },
+        };
+
+        t.expectError(case.expected, vm.run(0, &.{})) catch |e| {
+            @import("std").debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+        try t.expectEqual(.trapped, vm.state);
+    }
+}
