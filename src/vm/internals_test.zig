@@ -192,6 +192,25 @@ test "vm traps are terminal" {
     try t.expectEqual(ip_after_trap, vm.ip);
 }
 
+test "vm trap reports the faulting instruction" {
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+
+    // f() { return g() }   g() adds with an empty operand stack at ip 3.
+    vm.program = try loadProgram(.{
+        .code = &.{ call1, ret, nop, .{ .simple = .{ .op = .add } } },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
+            .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 },
+        },
+    });
+
+    try t.expect(vm.trapIp() == null);
+    try t.expectError(VmTrapError.StackUnderflow, vm.run(0, &.{}));
+    try t.expectEqual(3, vm.trapIp().?);
+}
+
 test "vm unknown opcode traps" {
     try expectTrap(.{
         .code = &.{.{ .raw = 0xFF }}, // opcode byte 0xFF, not in the enum

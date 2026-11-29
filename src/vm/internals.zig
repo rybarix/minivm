@@ -76,7 +76,9 @@ pub const LoadedProgram = struct {
 };
 
 /// Checks a Program once, before any VM runs it.
-/// TODO: single pass verifier
+/// Not a verifier: runtime checks are the safety. This only guarantees what
+/// the interpreter relies on without a runtime check (`code.len`), plus
+/// cheap early rejection of a malformed function table and constants.
 pub fn loadProgram(program: Program) LoadError!LoadedProgram {
     // `fetch` checks ip < code.len before ip += 1, so ip never overflows.
     if (program.code.len > @import("std").math.maxInt(u32)) return LoadError.ProgramTooLarge;
@@ -426,6 +428,8 @@ pub const Vm = struct {
     fp: usize = 0,
 
     state: State = .ready,
+    /// ip of the instruction that trapped. Only meaningful when trapped.
+    trap_ip: u32 = 0,
 
     fn pushFrame(
         vm: *Vm,
@@ -557,6 +561,14 @@ pub const Vm = struct {
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];
+    }
+
+    /// Where the run trapped: the ip of the faulting instruction, null
+    /// unless trapped. With no verifier, this is how compiler authors find
+    /// a malformed instruction.
+    pub fn trapIp(vm: *const Vm) ?u32 {
+        if (vm.state != .trapped) return null;
+        return vm.trap_ip;
     }
 
     fn fetch(vm: *Vm) VmTrapError!Instruction {
@@ -703,8 +715,10 @@ pub const Vm = struct {
     /// terminal: the first error marks the VM as trapped.
     fn execute(vm: *Vm) VmTrapError!void {
         while (vm.state == .running) {
+            const ip = vm.ip;
             vm.step() catch |err| {
                 vm.state = .trapped;
+                vm.trap_ip = ip;
                 return err;
             };
         }
