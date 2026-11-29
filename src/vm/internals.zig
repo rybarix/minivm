@@ -49,13 +49,55 @@ pub const Program = struct {
     code: []const Instruction = &.{},
     /// Indexed by `call imm24`.
     functions: []const FnProto = &.{},
-    /// Indexed by `push_const imm24`. Scalars only for now; `push_const`
-    /// traps on anything else (a string here would carry a host pointer).
+    /// Indexed by `push_const imm24`. Scalars only for now; `loadProgram`
+    /// rejects anything else (a string here would carry a host pointer).
     constants: []const Value = &.{},
 };
 
+pub const LoadError = error{
+    /// `code.len` doesn't fit the u32 instruction pointer.
+    ProgramTooLarge,
+    /// A function table entry is malformed.
+    InvalidFunction,
+    /// A constant isn't a scalar.
+    InvalidConstant,
+};
+
+/// A Program that passed `loadProgram`. Create it only through
+/// `loadProgram`: the VM relies on its checks.
+/// Borrows the Program's slices; the host keeps them alive.
+pub const LoadedProgram = struct {
+    /// `code.len <= maxInt(u32)`.
+    code: []const Instruction = &.{},
+    /// Every entry has `entry_ip < code.len` and `arity <= locals_count`.
+    functions: []const FnProto = &.{},
+    /// Scalars only.
+    constants: []const Value = &.{},
+};
+
+/// Checks a Program once, before any VM runs it.
+/// TODO: single pass verifier
+pub fn loadProgram(program: Program) LoadError!LoadedProgram {
+    // `fetch` checks ip < code.len before ip += 1, so ip never overflows.
+    if (program.code.len > @import("std").math.maxInt(u32)) return LoadError.ProgramTooLarge;
+
+    for (program.functions) |f| {
+        if (f.entry_ip >= program.code.len) return LoadError.InvalidFunction;
+        if (f.arity > f.locals_count) return LoadError.InvalidFunction;
+    }
+    for (program.constants) |value| {
+        if (!isScalar(value)) return LoadError.InvalidConstant;
+    }
+
+    return .{
+        .code = program.code,
+        .functions = program.functions,
+        .constants = program.constants,
+    };
+}
+
 /// One entry of the program's function table. Everything `call` needs to
-/// set up a frame. The verifier checks
+/// set up a frame. `loadProgram` checks
 /// `entry_ip < code.len` and `arity <= locals_count`, and `call` re-checks what it relies on.
 const FnProto = struct {
     /// First instruction of the function.
@@ -377,7 +419,7 @@ pub const State = enum {
 
 pub const Vm = struct {
     ip: u32 = 0,
-    program: Program = .{},
+    program: LoadedProgram = .{},
     stack: []Value,
     sp: usize = 0,
     frames: []Frame,
@@ -518,10 +560,7 @@ pub const Vm = struct {
     }
 
     fn fetch(vm: *Vm) VmTrapError!Instruction {
-        // TODO: `vm.ip += 1` overflows when code.len > maxInt(u32)
-        // (ip = 0xFFFFFFFF passes the bounds check below). Reject such
-        // programs once at load time (loadProgram), then the checked
-        // cast in handleGoto can become a plain cast too.
+        // ip < code.len <= maxInt(u32) (loadProgram), so ip += 1 can't overflow.
         if (vm.ip >= vm.program.code.len) return VmTrapError.IllegalIp;
         const instr = vm.program.code[vm.ip];
         vm.ip += 1;
@@ -583,8 +622,8 @@ pub const Vm = struct {
         return ip - backward;
     }
     fn handleGoto(vm: *Vm, offset: i24) VmTrapError!void {
-        const code_len = @import("std").math.cast(u32, vm.program.code.len) orelse
-            return VmTrapError.IllegalIp;
+        // code.len <= maxInt(u32) (loadProgram).
+        const code_len: u32 = @intCast(vm.program.code.len);
 
         vm.ip = try Vm.handleGotoBounds(code_len, vm.ip, offset);
     }

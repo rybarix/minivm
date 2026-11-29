@@ -13,6 +13,8 @@ const Program = internals.Program;
 const Instruction = internals.Instruction;
 const VmTrapError = internals.VmTrapError;
 const RunError = internals.RunError;
+const LoadError = internals.LoadError;
+const loadProgram = internals.loadProgram;
 
 // Instructions shared by the tests.
 const nop: Instruction = .{ .simple = .{ .op = .nop } };
@@ -38,7 +40,7 @@ const call2: Instruction = .{ .unsig = .{ .op = .call, .imm = 2 } };
 fn expectRun(program: Program, args: []const Value, expected: []const Value) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = program };
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
 
     try vm.run(0, args);
     const r = vm.results().?;
@@ -55,7 +57,7 @@ fn expectRun(program: Program, args: []const Value, expected: []const Value) !vo
 fn expectTrap(program: Program, args: []const Value, expected: VmTrapError) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = program };
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
 
     try t.expectError(expected, vm.run(0, args));
     try t.expectEqual(.trapped, vm.state);
@@ -63,15 +65,15 @@ fn expectTrap(program: Program, args: []const Value, expected: VmTrapError) !voi
 }
 
 /// Runs `fn(a, b) { return a <instr> b }` on a fresh VM.
-fn runBinary(instr: Instruction, lhs: Value, rhs: Value) RunError!Value {
+fn runBinary(instr: Instruction, lhs: Value, rhs: Value) (LoadError || RunError)!Value {
     var stack: [8]Value = undefined;
     var frames: [2]Frame = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = .{
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(.{
         .code = &.{ ld0, ld1, instr, ret },
         .functions = &.{
             .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
         },
-    } };
+    }) };
 
     try vm.run(0, &.{ lhs, rhs });
     return vm.results().?[0];
@@ -91,13 +93,13 @@ test "vm run executes the entry function to completion" {
     var vm = Vm{ .stack = &stack, .frames = &frames };
 
     // fn 0 (entry, 2 args): | call 1 | ret |      fn 1: | ret |
-    vm.program = .{
+    vm.program = try loadProgram(.{
         .code = &.{ call1, ret, ret },
         .functions = &.{
             .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 0, .return_count = 0 },
             .{ .entry_ip = 2, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
         },
-    };
+    });
 
     try t.expect(vm.results() == null);
     try vm.run(0, &.{ .{ .integer = 1 }, .{ .boolean = true } });
@@ -158,7 +160,7 @@ test "vm run rejects bad input and stays ready" {
     for (cases) |case| {
         var stack: [8]Value = undefined;
         var frames: [4]Frame = undefined;
-        var vm = Vm{ .stack = &stack, .frames = &frames, .program = program };
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
 
         t.expectError(case.expected, vm.run(case.index, case.args)) catch |e|
             return failed(case.name, e);
@@ -172,12 +174,12 @@ test "vm traps are terminal" {
     var vm = Vm{ .stack = &stack, .frames = &frames };
 
     // Entry function adds with an empty operand stack.
-    vm.program = .{
+    vm.program = try loadProgram(.{
         .code = &.{ .{ .simple = .{ .op = .add } }, nop },
         .functions = &.{
             .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 0 },
         },
-    };
+    });
 
     try t.expectError(VmTrapError.StackUnderflow, vm.run(0, &.{}));
     try t.expectEqual(.trapped, vm.state);
@@ -197,6 +199,57 @@ test "vm unknown opcode traps" {
             .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
         },
     }, &.{}, VmTrapError.IllegalInstruction);
+}
+
+test "loadProgram rejects malformed programs" {
+    // Never read: loadProgram rejects it on length alone.
+    const one = [_]Instruction{nop};
+    const too_long = @as([*]const Instruction, &one)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+
+    const TestCase = struct {
+        name: []const u8,
+        program: Program,
+        expected: LoadError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "code longer than the u32 ip can address",
+            .program = .{ .code = too_long },
+            .expected = LoadError.ProgramTooLarge,
+        },
+        .{
+            .name = "entry_ip at the end of the code",
+            .program = .{
+                .code = &.{ret},
+                .functions = &.{
+                    .{ .entry_ip = 1, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+                },
+            },
+            .expected = LoadError.InvalidFunction,
+        },
+        .{
+            .name = "more arguments than locals",
+            .program = .{
+                .code = &.{ret},
+                .functions = &.{
+                    .{ .entry_ip = 0, .arity = 2, .locals_count = 1, .max_operands = 0, .return_count = 0 },
+                },
+            },
+            .expected = LoadError.InvalidFunction,
+        },
+        .{
+            .name = "non-scalar constant",
+            .program = .{
+                .code = &.{ret},
+                .constants = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
+            },
+            .expected = LoadError.InvalidConstant,
+        },
+    };
+
+    for (cases) |case| {
+        t.expectError(case.expected, loadProgram(case.program)) catch |e| return failed(case.name, e);
+    }
 }
 
 // --- control flow ---
@@ -566,12 +619,6 @@ test "vm constants and locals traps" {
             .name = "constant index out of range",
             .code = &.{k3},
             .constants = &.{.{ .integer = 1 }},
-            .expected = VmTrapError.IllegalConstant,
-        },
-        .{
-            .name = "non-scalar constant",
-            .code = &.{k0},
-            .constants = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
             .expected = VmTrapError.IllegalConstant,
         },
         .{
