@@ -18,6 +18,12 @@ const Opcode = enum(u8) {
     push_const = 0xe,
     load_local = 0xf,
     store_local = 0x10,
+    eq = 0x11,
+    ne = 0x12,
+    lt = 0x13,
+    le = 0x14,
+    gt = 0x15,
+    ge = 0x16,
 };
 
 pub const Instruction = packed union {
@@ -173,6 +179,47 @@ fn executeBinary(
     };
 
     try stack.push(result);
+}
+
+const CompareOp = enum { eq, ne, lt, le, gt, ge };
+
+/// eq/ne never trap: values of different types are unequal (1 == 1.0 is false).
+/// Ordering is only defined for int/int and float/float, anything else traps.
+/// Floats follow IEEE 754: every comparison with NaN is false, except ne.
+fn executeCompare(
+    stack: *OperandStack,
+    comptime op: CompareOp,
+) VmTrapError!void {
+    const rhs = try stack.pop();
+    const lhs = try stack.pop();
+
+    const result: bool = switch (op) {
+        .eq => lhs.equal(rhs),
+        .ne => !lhs.equal(rhs),
+        .lt, .le, .gt, .ge => switch (lhs) {
+            .integer => |a| switch (rhs) {
+                .integer => |b| ordered(i64, op, a, b),
+                else => return VmTrapError.TypeMismatch,
+            },
+            .float => |a| switch (rhs) {
+                .float => |b| ordered(f64, op, a, b),
+                else => return VmTrapError.TypeMismatch,
+            },
+            else => return VmTrapError.TypeMismatch,
+        },
+    };
+
+    try stack.push(.{ .boolean = result });
+}
+
+fn ordered(comptime T: type, comptime op: CompareOp, a: T, b: T) bool {
+    return switch (op) {
+        .lt => a < b,
+        .le => a <= b,
+        .gt => a > b,
+        .ge => a >= b,
+        .eq, .ne => @compileError("not an ordering"),
+    };
 }
 
 test "operand stack ALU" {
@@ -495,6 +542,14 @@ pub const Vm = struct {
         try executeBinary(&ops, op);
         vm.sp = frame.operand_base + ops.sp;
     }
+
+    fn handleCompare(vm: *Vm, comptime op: CompareOp) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        try executeCompare(&ops, op);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
     fn handleGotoBounds(endi: u32, ip: u32, offset: i24) VmTrapError!u32 {
         if (ip > endi) return VmTrapError.IllegalJump;
 
@@ -622,6 +677,12 @@ pub const Vm = struct {
             .sub => return try vm.handleBinary(.sub),
             .mul => return try vm.handleBinary(.mul),
             .div => return try vm.handleBinary(.div),
+            .eq => return try vm.handleCompare(.eq),
+            .ne => return try vm.handleCompare(.ne),
+            .lt => return try vm.handleCompare(.lt),
+            .le => return try vm.handleCompare(.le),
+            .gt => return try vm.handleCompare(.gt),
+            .ge => return try vm.handleCompare(.ge),
             .goto => return try vm.handleGoto(instr.sig.imm),
             .if_false_goto => return try vm.handleIfFalseGoto(instr.sig.imm),
             .call => return try vm.handleCall(instr.unsig.imm),

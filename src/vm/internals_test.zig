@@ -757,3 +757,101 @@ test "vm constants and locals traps" {
         try t.expectEqual(.trapped, vm.state);
     }
 }
+
+test "vm comparisons" {
+    const t = @import("std").testing;
+    const nan = @import("std").math.nan(f64);
+
+    const eq: Instruction = .{ .simple = .{ .op = .eq } };
+    const ne: Instruction = .{ .simple = .{ .op = .ne } };
+    const lt: Instruction = .{ .simple = .{ .op = .lt } };
+    const le: Instruction = .{ .simple = .{ .op = .le } };
+    const gt: Instruction = .{ .simple = .{ .op = .gt } };
+    const ge: Instruction = .{ .simple = .{ .op = .ge } };
+    const ld0: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 0 } };
+    const ld1: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 1 } };
+    const ret: Instruction = .{ .simple = .{ .op = .ret } };
+
+    const TestCase = struct {
+        instr: Instruction,
+        lhs: Value,
+        rhs: Value,
+        expected: ?bool, // null = must trap with TypeMismatch
+    };
+    const cases = [_]TestCase{
+        .{ .instr = lt, .lhs = .{ .integer = 1 }, .rhs = .{ .integer = 2 }, .expected = true },
+        .{ .instr = le, .lhs = .{ .integer = 2 }, .rhs = .{ .integer = 2 }, .expected = true },
+        .{ .instr = gt, .lhs = .{ .integer = 1 }, .rhs = .{ .integer = 2 }, .expected = false },
+        .{ .instr = ge, .lhs = .{ .integer = 2 }, .rhs = .{ .integer = 2 }, .expected = true },
+        .{ .instr = lt, .lhs = .{ .float = 1.5 }, .rhs = .{ .float = 2.5 }, .expected = true },
+        .{ .instr = eq, .lhs = .{ .integer = 3 }, .rhs = .{ .integer = 3 }, .expected = true },
+        .{ .instr = ne, .lhs = .{ .integer = 3 }, .rhs = .{ .integer = 3 }, .expected = false },
+        // eq/ne never trap: different types are unequal.
+        .{ .instr = eq, .lhs = .{ .integer = 1 }, .rhs = .{ .float = 1.0 }, .expected = false },
+        .{ .instr = ne, .lhs = .{ .integer = 1 }, .rhs = .{ .boolean = true }, .expected = true },
+        .{ .instr = eq, .lhs = Value.nilValue(), .rhs = Value.nilValue(), .expected = true },
+        // IEEE 754: NaN is unordered, so !(a < b) is not a >= b.
+        .{ .instr = eq, .lhs = .{ .float = nan }, .rhs = .{ .float = nan }, .expected = false },
+        .{ .instr = ne, .lhs = .{ .float = nan }, .rhs = .{ .float = nan }, .expected = true },
+        .{ .instr = lt, .lhs = .{ .float = nan }, .rhs = .{ .float = 1.0 }, .expected = false },
+        .{ .instr = ge, .lhs = .{ .float = nan }, .rhs = .{ .float = 1.0 }, .expected = false },
+        // Ordering is only int/int and float/float.
+        .{ .instr = lt, .lhs = .{ .integer = 1 }, .rhs = .{ .float = 2.5 }, .expected = null },
+        .{ .instr = lt, .lhs = .{ .boolean = false }, .rhs = .{ .boolean = true }, .expected = null },
+        .{ .instr = le, .lhs = Value.nilValue(), .rhs = Value.nilValue(), .expected = null },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = .{
+            .code = &.{ ld0, ld1, case.instr, ret },
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+            },
+        } };
+
+        if (case.expected) |expected| {
+            try vm.run(0, &.{ case.lhs, case.rhs });
+            const r = vm.results().?;
+            try t.expectEqual(1, r.len);
+            try t.expectEqual(expected, r[0].boolean);
+        } else {
+            try t.expectError(VmTrapError.TypeMismatch, vm.run(0, &.{ case.lhs, case.rhs }));
+            try t.expectEqual(.trapped, vm.state);
+        }
+    }
+}
+
+test "vm comparison drives if_false_goto" {
+    const t = @import("std").testing;
+
+    // max(a, b) { if (a > b) return a; return b }
+    const program: Program = .{
+        .code = &.{
+            .{ .unsig = .{ .op = .load_local, .imm = 0 } }, // 0
+            .{ .unsig = .{ .op = .load_local, .imm = 1 } }, // 1
+            .{ .simple = .{ .op = .gt } }, // 2
+            .{ .sig = .{ .op = .if_false_goto, .imm = 2 } }, // 3 -> 6
+            .{ .unsig = .{ .op = .load_local, .imm = 0 } }, // 4
+            .{ .simple = .{ .op = .ret } }, // 5
+            .{ .unsig = .{ .op = .load_local, .imm = 1 } }, // 6
+            .{ .simple = .{ .op = .ret } }, // 7
+        },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 2, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+        },
+    };
+
+    const cases = [_][3]i64{ .{ 7, 3, 7 }, .{ 3, 7, 7 }, .{ 5, 5, 5 } };
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .program = program };
+
+        try vm.run(0, &.{ .{ .integer = case[0] }, .{ .integer = case[1] } });
+        const r = vm.results().?;
+        try t.expectEqual(1, r.len);
+        try t.expectEqual(case[2], r[0].integer);
+    }
+}

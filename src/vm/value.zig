@@ -55,6 +55,7 @@ pub const Value = union(enum) {
 
     pub fn equal(self: Value, rhs: Value) bool {
         return switch (self) {
+            .nil => rhs == .nil,
             .integer => |a| switch (rhs) {
                 .integer => |b| a == b,
                 else => false,
