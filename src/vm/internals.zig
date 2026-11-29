@@ -1,4 +1,8 @@
 const Value = @import("./value.zig").Value;
+const heap_mod = @import("./heap.zig");
+const array = @import("./array.zig");
+const Heap = heap_mod.Heap;
+const Ref = heap_mod.Ref;
 
 const Opcode = enum(u8) {
     halt = 0x0,
@@ -24,6 +28,8 @@ const Opcode = enum(u8) {
     le = 0x14,
     gt = 0x15,
     ge = 0x16,
+    array_new = 0x17,
+    array_len = 0x18,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -383,6 +389,16 @@ pub const VmTrapError = error{
     /// fixed return count.
     ReturnCountMismatch,
     TypeMismatch,
+    /// The guest heap is full.
+    HeapExhausted,
+    /// A heap ref that doesn't point at a valid object. The guest can't
+    /// make refs, so this means a VM bug, caught before any bad access.
+    IllegalRef,
+    /// An array index outside 0..len, or pop on an empty array.
+    IndexOutOfBounds,
+    /// The entry function returned something other than nil, integer,
+    /// float or boolean. Heap values can't leave the VM until copy-out exists.
+    NonScalarResult,
     /// The VM already trapped. Traps are terminal; nothing runs after one.
     Trapped,
 };
@@ -426,6 +442,9 @@ pub const Vm = struct {
     sp: usize = 0,
     frames: []Frame,
     fp: usize = 0,
+    /// Guest objects (arrays). Empty by default: every allocation traps
+    /// with HeapExhausted.
+    heap: Heap = .empty,
 
     state: State = .ready,
     /// ip of the instruction that trapped. Only meaningful when trapped.
@@ -493,7 +512,13 @@ pub const Vm = struct {
         const ops = try vm.frameOperands(callee);
         if (ops.count() != n) return VmTrapError.ReturnCountMismatch;
 
-        if (vm.fp == 1) return vm.finishRun(ops.storage[ops.sp - n .. ops.sp]);
+        if (vm.fp == 1) {
+            const run_results = ops.storage[ops.sp - n .. ops.sp];
+            for (run_results) |value| {
+                if (!isScalar(value)) return VmTrapError.NonScalarResult;
+            }
+            return vm.finishRun(run_results);
+        }
 
         const caller = &vm.frames[vm.fp - 2];
 
@@ -555,9 +580,8 @@ pub const Vm = struct {
     }
 
     /// The entry function's results once the run has finished, null before.
-    /// Empty after `halt`.
-    /// TODO: results must be scalars too once the guest can produce
-    /// strings/arrays/maps; nothing can yet.
+    /// Empty after `halt`. Always scalars: `ret` from the entry frame traps
+    /// with NonScalarResult otherwise.
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];
@@ -697,6 +721,32 @@ pub const Vm = struct {
         vm.ip = callee.entry_ip;
     }
 
+    /// Pushes a new empty array with room for `capacity` elements.
+    fn handleArrayNew(vm: *Vm, capacity: u24) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const ref = try array.new(&vm.heap, capacity);
+        try ops.push(.{ .array = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// Pops an array and pushes its length.
+    fn handleArrayLen(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const ref = try popArray(&ops);
+        try ops.push(.{ .integer = try array.len(&vm.heap, ref) });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// Pops the top operand, which must be an array.
+    fn popArray(ops: *OperandStack) VmTrapError!Ref {
+        return switch (try ops.pop()) {
+            .array => |ref| ref,
+            else => VmTrapError.TypeMismatch,
+        };
+    }
+
     /// Pops the condition. Jumps only on `false`, falls through on `true`.
     /// Any non-boolean condition traps.
     fn handleIfFalseGoto(vm: *Vm, offset: i24) VmTrapError!void {
@@ -754,6 +804,8 @@ pub const Vm = struct {
             .push_const => return try vm.handlePushConst(instr.unsig.imm),
             .load_local => return try vm.handleLoadLocal(instr.unsig.imm),
             .store_local => return try vm.handleStoreLocal(instr.unsig.imm),
+            .array_new => return try vm.handleArrayNew(instr.unsig.imm),
+            .array_len => return try vm.handleArrayLen(),
             _ => return VmTrapError.IllegalInstruction,
         }
     }

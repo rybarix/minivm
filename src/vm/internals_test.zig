@@ -7,6 +7,8 @@ const t = std.testing;
 
 const internals = @import("./internals.zig");
 const Value = @import("./value.zig").Value;
+const heap_mod = @import("./heap.zig");
+const Heap = heap_mod.Heap;
 const Vm = internals.Vm;
 const Frame = internals.Frame;
 const Program = internals.Program;
@@ -40,7 +42,8 @@ const call2: Instruction = .{ .unsig = .{ .op = .call, .imm = 2 } };
 fn expectRun(program: Program, args: []const Value, expected: []const Value) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program) };
 
     try vm.run(0, args);
     const r = vm.results().?;
@@ -57,7 +60,8 @@ fn expectRun(program: Program, args: []const Value, expected: []const Value) !vo
 fn expectTrap(program: Program, args: []const Value, expected: VmTrapError) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program) };
 
     try t.expectError(expected, vm.run(0, args));
     try t.expectEqual(.trapped, vm.state);
@@ -797,4 +801,116 @@ test "vm comparisons" {
             try t.expectError(VmTrapError.TypeMismatch, result);
         }
     }
+}
+
+// --- arrays ---
+
+const array_len: Instruction = .{ .simple = .{ .op = .array_len } };
+
+fn arrayNew(capacity: u24) Instruction {
+    return .{ .unsig = .{ .op = .array_new, .imm = capacity } };
+}
+
+test "vm array_new and array_len" {
+    const eq: Instruction = .{ .simple = .{ .op = .eq } };
+
+    // 1 local, room for 2 operands, 1 result.
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: Value,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "a new array is empty",
+            .code = &.{ arrayNew(0), array_len, ret },
+            .expected = .{ .integer = 0 },
+        },
+        .{
+            .name = "capacity is room, not length",
+            .code = &.{ arrayNew(5), array_len, ret },
+            .expected = .{ .integer = 0 },
+        },
+        .{
+            .name = "an array equals itself",
+            .code = &.{ arrayNew(0), st0, ld0, ld0, eq, ret },
+            .expected = .{ .boolean = true },
+        },
+        .{
+            .name = "two new arrays are distinct",
+            .code = &.{ arrayNew(0), arrayNew(0), eq, ret },
+            .expected = .{ .boolean = false },
+        },
+    };
+
+    for (cases) |case| {
+        expectRun(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 2, .return_count = 1 },
+            },
+        }, &.{}, &.{case.expected}) catch |e| return failed(case.name, e);
+    }
+}
+
+test "vm array_new and array_len traps" {
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        expected: VmTrapError,
+    };
+    const cases = [_]TestCase{
+        .{
+            .name = "array larger than the heap",
+            .code = &.{arrayNew(std.math.maxInt(u24))},
+            .expected = VmTrapError.HeapExhausted,
+        },
+        .{
+            .name = "length of a non-array",
+            .code = &.{ k0, array_len },
+            .expected = VmTrapError.TypeMismatch,
+        },
+    };
+
+    for (cases) |case| {
+        expectTrap(.{
+            .code = case.code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+            },
+            .constants = &.{.{ .integer = 1 }},
+        }, &.{}, case.expected) catch |e| return failed(case.name, e);
+    }
+}
+
+test "vm without a heap traps on allocation" {
+    var stack: [4]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(.{
+        .code = &.{arrayNew(0)},
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+        },
+    }) };
+
+    try t.expectError(VmTrapError.HeapExhausted, vm.run(0, &.{}));
+}
+
+test "vm entry function can't return an array" {
+    // Inside the VM arrays pass between functions freely; only the entry
+    // function's results cross to the host, and those must be scalars.
+    try expectRun(.{
+        .code = &.{ call1, array_len, ret, arrayNew(0), ret },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
+            .{ .entry_ip = 3, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
+        },
+    }, &.{}, &.{.{ .integer = 0 }});
+
+    try expectTrap(.{
+        .code = &.{ arrayNew(0), ret },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
+        },
+    }, &.{}, VmTrapError.NonScalarResult);
 }
