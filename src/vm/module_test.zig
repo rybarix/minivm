@@ -148,3 +148,17 @@ test "module can't carry an array constant" {
         .constants = &.{.{ .array = @import("./heap.zig").Ref.toRef(8) }},
     }));
 }
+
+test "module with a 255-byte import name, the longest allowed" {
+    // Found by the fuzzer: the name length plus its 0 byte overflowed a u8.
+    const name: [255]u8 = comptime blk: {
+        var n: [255]u8 = @splat('a');
+        n[1] = '.';
+        break :blk n;
+    };
+    const bytes = try module.encode(t.allocator, .{ .imports = &.{.{ .name = &name, .arity = 0, .return_count = 0 }} });
+    defer t.allocator.free(bytes);
+    var m = try module.parse(t.allocator, bytes);
+    defer m.deinit(t.allocator);
+    try t.expectEqualStrings(&name, m.imports[0].name);
+}

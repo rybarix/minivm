@@ -125,7 +125,7 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) ModuleError!Module
     for (0..import_count) |_| {
         const name_len = (try r.take(import_len))[2];
         _ = try r.take(name_len);
-        names_len += name_len + 1;
+        names_len += @as(usize, name_len) + 1; // in usize: 255 + 1 doesn't fit a u8
     }
 
     // The same for the strings, after the functions and constants.

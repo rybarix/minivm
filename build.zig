@@ -159,12 +159,17 @@ pub fn build(b: *std.Build) void {
     // Own module so the tests honour -Doptimize (`mod` leaves optimize to
     // its consumers). Guest behaviour must not depend on the build mode, so
     // run them with -Doptimize=ReleaseFast too.
+    // `-Dtest-filter=...` runs only matching tests. The fuzzer fuzzes the
+    // first fuzz test it finds, so pick one: `zig build test --fuzz
+    // -Dtest-filter="fuzz generated programs"`.
+    const test_filters = b.option([]const []const u8, "test-filter", "Only run tests whose names contain this") orelse &.{};
     const mod_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .filters = test_filters,
     });
 
     // A run step that will run the test executable.

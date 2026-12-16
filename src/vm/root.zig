@@ -23,4 +23,5 @@ test {
     _ = @import("string_test.zig");
     _ = @import("map.zig");
     _ = @import("map_test.zig");
+    _ = @import("fuzz_test.zig");
 }
