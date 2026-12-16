@@ -125,3 +125,43 @@ test "heap reads a final zero-length block" {
     try t.expectEqual(header_len, (try heap.header(last)).len);
     try t.expectEqual(0, (try heap.payload(last)).len);
 }
+
+test "heap alloc reuses the first free block that fits and splits it" {
+    var memory: [128]u8 align(heap_mod.alignment) = undefined;
+    var heap = Heap.init(&memory);
+
+    const a = try heap.alloc(.values, 40); // 48 bytes at 0
+    _ = try heap.alloc(.values, 8); // 16 bytes at 48
+    _ = try heap.alloc(.values, 56); // 64 bytes at 64: the heap is full
+    @memset(try heap.payload(a), 0x41);
+    (try heap.header(a)).kind = .free; // what sweep does to a dead block
+
+    // Bumping can't help (top == capacity), so the free block is split.
+    const b = try heap.alloc(.values, 8);
+    try t.expectEqual(a.offset(), b.offset());
+    try t.expectEqual(16, (try heap.header(b)).len);
+    for (try heap.payload(b)) |byte| try t.expectEqual(0, byte); // no leftovers
+    const rest = refAt(16 + header_len);
+    try t.expectEqual(.free, (try heap.header(rest)).kind);
+    try t.expectEqual(32, (try heap.header(rest)).len);
+
+    // The rest fits a 32-byte block exactly; then nothing is left.
+    const c = try heap.alloc(.values, 24);
+    try t.expectEqual(rest.offset(), c.offset());
+    try t.expectEqual(32, (try heap.header(c)).len);
+    try t.expectError(HeapError.HeapExhausted, heap.alloc(.values, 0));
+    try t.expectEqual(128, heap.top);
+}
+
+test "heap alloc skips free blocks that are too small" {
+    var memory: [64]u8 align(heap_mod.alignment) = undefined;
+    var heap = Heap.init(&memory);
+
+    const a = try heap.alloc(.values, 8); // 16 bytes
+    _ = try heap.alloc(.values, 40); // 48 bytes: full
+    (try heap.header(a)).kind = .free;
+
+    try t.expectError(HeapError.HeapExhausted, heap.alloc(.values, 16)); // needs 24
+    try t.expectEqual(.free, (try heap.header(a)).kind); // untouched
+    _ = try heap.alloc(.values, 8); // exactly 16 still fits
+}

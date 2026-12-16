@@ -1,12 +1,13 @@
-//! Mark & sweep garbage collector. Only the mark phase so far.
+//! Mark & sweep garbage collector. Stop-the-world and non-moving: the guest
+//! is paused for a whole collection, and live blocks keep their offsets.
 //!
 //! Tri-color marking over heap blocks:
 //! - white: not reached (yet). Every block starts white (`Heap.alloc`).
 //! - gray: reached, but the blocks it points to haven't been shaded yet.
 //! - black: reached, and everything it points to is shaded.
-//! After `mark`, black blocks are live and white blocks are garbage. Sweep
-//! (not implemented yet) must free the white blocks and turn the black ones
-//! back to white, or the next mark would skip them and miss their children.
+//! After `mark`, black blocks are live and white blocks are garbage. `sweep`
+//! frees the white blocks and turns the black ones back to white, or the
+//! next mark would skip them and miss their children.
 //!
 //! Gray blocks wait in a fixed-size worklist the caller provides. When it's
 //! full, a block is still turned gray but not queued, and `overflowed` is
@@ -24,7 +25,7 @@ const Ref = heap_mod.Ref;
 const Value = value_mod.Value;
 const Slot = value_mod.Slot;
 
-pub const MarkError = error{
+pub const GcError = error{
     /// A ref, header or slot that no real object can have. Refs are
     /// VM-internal, so this means a VM bug, caught before any bad access.
     IllegalRef,
@@ -60,7 +61,7 @@ pub const Worklist = struct {
 /// Marks every block reachable from `roots` black. Blocks must be white or
 /// black on entry (fresh, or after a sweep); `wl` may hold anything, it's
 /// reset first.
-pub fn mark(heap: *const Heap, roots: []const Value, wl: *Worklist) MarkError!void {
+pub fn mark(heap: *const Heap, roots: []const Value, wl: *Worklist) GcError!void {
     wl.len = 0;
     wl.overflowed = false;
 
@@ -79,13 +80,13 @@ pub fn mark(heap: *const Heap, roots: []const Value, wl: *Worklist) MarkError!vo
     }
 }
 
-fn header(heap: *const Heap, ref: Ref) MarkError!*Header {
-    return heap.header(ref) catch MarkError.IllegalRef;
+fn header(heap: *const Heap, ref: Ref) GcError!*Header {
+    return heap.header(ref) catch GcError.IllegalRef;
 }
 
 /// Turns a white block gray and queues it. Gray and black blocks are
 /// already known, which is what stops cycles and self-references.
-fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) MarkError!void {
+fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
     const h = try header(heap, ref);
     if (h.color == .white) {
         h.color = .gray;
@@ -93,7 +94,7 @@ fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) MarkError!void {
     }
 }
 
-fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) MarkError!void {
+fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
     switch (value) {
         .array => |ref| try shade(heap, wl, ref),
         .nil, .integer, .float, .boolean => {},
@@ -101,12 +102,12 @@ fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) MarkError!void {
 }
 
 /// Shades every block `ref`'s block points to, then turns it black.
-fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) MarkError!void {
+fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
     const h = try header(heap, ref);
     switch (h.kind) {
         // An array object points to its storage block (if it has one).
         .array => {
-            const storage = array.storageOf(heap, ref) catch return MarkError.IllegalRef;
+            const storage = array.storageOf(heap, ref) catch return GcError.IllegalRef;
             if (storage) |s| {
                 try shade(heap, wl, s);
             }
@@ -114,21 +115,22 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) MarkError!void {
         // Storage points to whatever its Slots hold. All of them, not just
         // 0..len: slots past len are nil (zeroed, or cleared by pop).
         .values => {
-            const bytes = heap.payload(ref) catch return MarkError.IllegalRef;
+            const bytes = heap.payload(ref) catch return GcError.IllegalRef;
             const slots: []const Slot = @ptrCast(bytes[0 .. bytes.len - bytes.len % @sizeOf(Slot)]);
             for (slots) |slot| {
-                const value = slot.decode() catch return MarkError.IllegalRef;
+                const value = slot.decode() catch return GcError.IllegalRef;
                 try shadeValue(heap, wl, value);
             }
         },
-        _ => return MarkError.IllegalRef,
+        // Nothing points into free space.
+        .free, _ => return GcError.IllegalRef,
     }
     h.color = .black;
 }
 
 /// Walks the heap from start to end and scans every gray block. Each walk
 /// turns at least one gray block black, so `mark` terminates.
-fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) MarkError!void {
+fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) GcError!void {
     var start: u32 = 0;
     while (start < heap.top) {
         // Can't overflow: start < top <= capacity, all multiples of 8, and
@@ -140,4 +142,42 @@ fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) MarkError!void {
         }
         start += h.len; // header() checked h.len <= top - start
     }
+}
+
+/// Frees every white block and turns every black one back to white. Walks
+/// the heap once; a free block right after another free block is merged
+/// into it, so free space never sits in pieces next to itself. A free run
+/// at the end of the heap is given back to `top`. Run after `mark`.
+pub fn sweep(heap: *Heap) GcError!void {
+    var start: u32 = 0;
+    // The free block the current run of free blocks is merged into.
+    var run: ?*Header = null;
+    var run_start: u32 = 0;
+
+    while (start < heap.top) {
+        // Can't overflow: see scanGrayBlocks.
+        const h = try header(heap, Ref.toRef(start + heap_mod.header_len));
+        const len = h.len;
+
+        if (h.kind == .free or h.color == .white) {
+            // Dead (or already free). Marked free even when merged, so a
+            // stale ref to it is rejected until the space is reused.
+            h.kind = .free;
+            h.color = .white;
+            if (run) |r| {
+                r.len += len; // can't overflow: the run lies within top
+            } else {
+                run = h;
+                run_start = start;
+            }
+        } else if (h.color == .black) {
+            h.color = .white; // live: ready for the next mark
+            run = null;
+        } else {
+            return GcError.IllegalRef; // gray: mark didn't finish
+        }
+        start += len; // header() checked len <= top - start
+    }
+
+    if (run != null) heap.top = run_start;
 }

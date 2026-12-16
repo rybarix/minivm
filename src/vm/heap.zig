@@ -7,8 +7,9 @@
 //! References are `u32` offsets into the region, never native pointers, so
 //! VM state doesn't depend on where the host's buffer sits in memory.
 //!
-//! For now allocation only bumps `top`; nothing is freed. The mark & sweep
-//! collector will turn dead blocks into free blocks and add a free list.
+//! Allocation bumps `top` while there's room, then reuses the first free
+//! block that fits. The collector (gc.zig) turns dead blocks into free
+//! blocks and merges neighbouring ones.
 
 const std = @import("std");
 
@@ -40,6 +41,8 @@ pub const Kind = enum(u8) {
     array,
     /// Storage for an array's elements: a run of Slots.
     values,
+    /// Space freed by the GC, reusable by `alloc`. Its payload is garbage.
+    free,
     _,
 };
 
@@ -110,15 +113,42 @@ pub const Heap = struct {
     pub fn alloc(heap: *Heap, kind: Kind, payload_len: u32) HeapError!Ref {
         // u64 can't overflow: header_len + maxInt(u32) + alignment.
         const wanted: u64 = std.mem.alignForward(u64, @as(u64, header_len) + payload_len, alignment);
-        if (wanted > heap.capacity - heap.top) return HeapError.HeapExhausted;
-        const block_len: u32 = @intCast(wanted); // <= capacity - top, so it fits
+        if (wanted > heap.capacity) return HeapError.HeapExhausted;
+        const block_len: u32 = @intCast(wanted); // <= capacity, so it fits
 
-        const start = heap.top;
-        heap.top += block_len;
+        var start: u32 = undefined;
+        if (block_len <= heap.capacity - heap.top) {
+            start = heap.top;
+            heap.top += block_len;
+        } else {
+            start = try heap.takeFree(block_len) orelse return HeapError.HeapExhausted;
+        }
         const block: *Header = @ptrCast(@alignCast(&heap.memory[start]));
         block.* = .{ .len = block_len, .kind = kind };
         @memset(heap.memory[start + header_len .. start + block_len], 0);
         return Ref.toRef(start + header_len);
+    }
+
+    /// Finds the first free block of at least `block_len` bytes, splits off
+    /// what it doesn't need as a smaller free block, and returns its start.
+    /// Lengths are multiples of `alignment`, so the rest is either nothing
+    /// or room for at least a header.
+    fn takeFree(heap: *Heap, block_len: u32) HeapError!?u32 {
+        var start: u32 = 0;
+        while (start < heap.top) {
+            // Can't overflow: start < top <= capacity <= maxInt(u32) rounded down.
+            const h = try heap.header(Ref.toRef(start + header_len));
+            if (h.kind == .free and h.len >= block_len) {
+                const rest = h.len - block_len;
+                if (rest > 0) {
+                    const tail: *Header = @ptrCast(@alignCast(&heap.memory[start + block_len]));
+                    tail.* = .{ .len = rest, .kind = .free };
+                }
+                return start;
+            }
+            start += h.len; // header() checked h.len <= top - start
+        }
+        return null;
     }
 
     /// The header of `ref`'s block, checked: the block lies inside the used
@@ -133,7 +163,7 @@ pub const Heap = struct {
         if (h.len < header_len or h.len > heap.top - start or h.len % alignment != 0)
             return HeapError.IllegalRef;
         switch (h.kind) {
-            .array, .values => {},
+            .array, .values, .free => {},
             _ => return HeapError.IllegalRef,
         }
         switch (h.color) {
