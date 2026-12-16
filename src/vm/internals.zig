@@ -403,6 +403,8 @@ pub const VmTrapError = error{
     IllegalRef,
     /// An array index outside 0..len, or pop on an empty array.
     IndexOutOfBounds,
+    /// The run used up its fuel (`Vm.fuel`).
+    OutOfFuel,
     /// The entry function returned something other than nil, integer,
     /// float or boolean. Heap values can't leave the VM until copy-out exists.
     NonScalarResult,
@@ -452,6 +454,9 @@ pub const Vm = struct {
     /// Guest objects (arrays). Empty by default: every allocation traps
     /// with HeapExhausted.
     heap: Heap = .empty,
+    /// Instructions the guest may still execute. Each one costs 1.
+    /// At 0 the run traps with OutOfFuel before executing the next instruction.
+    fuel: u64 = @import("std").math.maxInt(u64),
 
     state: State = .ready,
     /// ip of the instruction that trapped. Only meaningful when trapped.
@@ -562,7 +567,7 @@ pub const Vm = struct {
     /// Starts a run: calls function `index` of the program with `args` and
     /// executes until the run finishes or traps. Read results with `results()`.
     /// Only works on a READY VM. Arguments must be scalars.
-    /// TODO(fuel): there is no CPU limit yet; an endless loop never returns.
+    /// Bounded by `fuel`: an endless loop traps with OutOfFuel.
     pub fn run(vm: *Vm, index: usize, args: []const Value) RunError!void {
         if (vm.state != .ready) return RunError.NotReady;
         if (index >= vm.program.functions.len) return RunError.IllegalFunction;
@@ -838,6 +843,12 @@ pub const Vm = struct {
     fn execute(vm: *Vm) VmTrapError!void {
         while (vm.state == .running) {
             const ip = vm.ip;
+            if (vm.fuel == 0) {
+                vm.state = .trapped;
+                vm.trap_ip = ip;
+                return VmTrapError.OutOfFuel;
+            }
+            vm.fuel -= 1;
             vm.step() catch |err| {
                 vm.state = .trapped;
                 vm.trap_ip = ip;

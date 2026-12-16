@@ -216,6 +216,42 @@ test "vm trap reports the faulting instruction" {
     try t.expectEqual(3, vm.trapIp().?);
 }
 
+test "vm traps when fuel runs out" {
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .fuel = 10 };
+
+    // f() { nop; loop: goto loop }
+    vm.program = try loadProgram(.{
+        .code = &.{ nop, .{ .sig = .{ .op = .goto, .imm = -1 } } },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+        },
+    });
+
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{}));
+    try t.expectEqual(.trapped, vm.state);
+    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(1, vm.trapIp().?); // the goto that had no fuel left
+}
+
+test "vm with exactly enough fuel finishes" {
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .fuel = 3 };
+
+    vm.program = try loadProgram(.{
+        .code = &.{ nop, nop, halt },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+        },
+    });
+
+    try vm.run(0, &.{});
+    try t.expectEqual(.finished, vm.state);
+    try t.expectEqual(0, vm.fuel);
+}
+
 test "vm unknown opcode traps" {
     try expectTrap(.{
         .code = &.{.{ .raw = 0xFF }}, // opcode byte 0xFF, not in the enum
