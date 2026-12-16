@@ -104,24 +104,30 @@ pub const SlotError = error{
 /// valid Slot; `decode` checks the contents explicitly.
 /// All-zero bytes are nil, so zeroed heap memory is a run of nils.
 pub const Slot = extern struct {
-    tag: u8,
-    _reserved: [7]u8 = @splat(0),
-    /// The integer's or float's bits, 0/1 for a boolean, a ref's offset.
-    payload: u64,
+    /// Non-exhaustive: any byte is a valid Tag; unknown ones are rejected
+    /// in `decode`.
+    pub const Tag = enum(u8) { nil, integer, float, boolean, array, _ };
 
-    pub const nil = 0;
-    pub const integer = 1;
-    pub const float = 2;
-    pub const boolean = 3;
-    pub const array = 4;
+    tag: Tag,
+    _reserved: [7]u8 = @splat(0),
+    as: Payload,
+
+    /// Every field accepts any bits. nil, boolean and ref go through `raw`,
+    /// so the whole 8 bytes are checked and each Value has exactly one
+    /// encoding (and decoding doesn't depend on byte order).
+    pub const Payload = extern union {
+        raw: u64,
+        integer: i64,
+        float: f64,
+    };
 
     pub fn encode(value: Value) SlotError!Slot {
         return switch (value) {
-            .nil => .{ .tag = nil, .payload = 0 },
-            .integer => |i| .{ .tag = integer, .payload = @bitCast(i) },
-            .float => |f| .{ .tag = float, .payload = @bitCast(f) },
-            .boolean => |b| .{ .tag = boolean, .payload = @intFromBool(b) },
-            .array => |r| .{ .tag = array, .payload = r.offset() },
+            .nil => .{ .tag = .nil, .as = .{ .raw = 0 } },
+            .integer => |i| .{ .tag = .integer, .as = .{ .integer = i } },
+            .float => |f| .{ .tag = .float, .as = .{ .float = f } },
+            .boolean => |b| .{ .tag = .boolean, .as = .{ .raw = @intFromBool(b) } },
+            .array => |r| .{ .tag = .array, .as = .{ .raw = r.offset() } },
             .string, .hashmap => SlotError.TypeMismatch,
         };
     }
@@ -129,23 +135,25 @@ pub const Slot = extern struct {
     pub fn decode(slot: Slot) SlotError!Value {
         if (!std.mem.allEqual(u8, &slot._reserved, 0)) return SlotError.IllegalRef;
         return switch (slot.tag) {
-            nil => if (slot.payload == 0) Value.nilValue() else SlotError.IllegalRef,
-            integer => .{ .integer = @bitCast(slot.payload) },
-            float => .{ .float = @bitCast(slot.payload) },
-            boolean => switch (slot.payload) {
+            .nil => if (slot.as.raw == 0) Value.nilValue() else SlotError.IllegalRef,
+            .integer => .{ .integer = slot.as.integer },
+            .float => .{ .float = slot.as.float },
+            .boolean => switch (slot.as.raw) {
                 0 => .{ .boolean = false },
                 1 => .{ .boolean = true },
                 else => SlotError.IllegalRef,
             },
-            array => .{ .array = Ref.toRef(std.math.cast(u32, slot.payload) orelse
+            .array => .{ .array = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
-            else => SlotError.IllegalRef,
+            _ => SlotError.IllegalRef,
         };
     }
 };
 
 comptime {
     std.debug.assert(@sizeOf(Slot) == 16);
+    std.debug.assert(@offsetOf(Slot, "as") == 8);
+    std.debug.assert(@sizeOf(Slot.Payload) == 8);
     // Slots sit in heap payloads, which start at multiples of heap.alignment.
     std.debug.assert(heap.alignment % @alignOf(Slot) == 0);
 }

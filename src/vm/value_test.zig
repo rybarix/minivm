@@ -22,7 +22,7 @@ test "slot round-trips every storable value" {
         const back = try (try Slot.encode(v)).decode();
         try t.expectEqual(std.meta.activeTag(v), std.meta.activeTag(back));
         // Bit-exact, so -0.0 and the integer extremes survive.
-        try t.expectEqual((try Slot.encode(v)).payload, (try Slot.encode(back)).payload);
+        try t.expectEqual((try Slot.encode(v)).as.raw, (try Slot.encode(back)).as.raw);
     }
 }
 
@@ -33,11 +33,11 @@ test "slot of zeroed memory is nil" {
 
 test "slot rejects bytes no encoded value can have" {
     const cases = [_]Slot{
-        .{ .tag = 99, .payload = 0 }, // unknown tag
-        .{ .tag = Slot.boolean, .payload = 2 }, // a bool that isn't 0 or 1
-        .{ .tag = Slot.array, .payload = @as(u64, std.math.maxInt(u32)) + 1 }, // ref beyond u32
-        .{ .tag = Slot.nil, .payload = 1 }, // a nil carrying a payload
-        .{ .tag = Slot.integer, ._reserved = .{ 0, 0, 0, 1, 0, 0, 0 }, .payload = 0 }, // reserved bytes set
+        .{ .tag = @enumFromInt(99), .as = .{ .raw = 0 } }, // unknown tag
+        .{ .tag = .boolean, .as = .{ .raw = 2 } }, // a bool that isn't 0 or 1
+        .{ .tag = .array, .as = .{ .raw = @as(u64, std.math.maxInt(u32)) + 1 } }, // ref beyond u32
+        .{ .tag = .nil, .as = .{ .raw = 1 } }, // a nil carrying a payload
+        .{ .tag = .integer, ._reserved = .{ 0, 0, 0, 1, 0, 0, 0 }, .as = .{ .raw = 0 } }, // reserved bytes set
     };
     for (cases) |slot| try t.expectError(SlotError.IllegalRef, slot.decode());
 }

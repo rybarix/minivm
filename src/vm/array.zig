@@ -107,7 +107,7 @@ pub fn pop(heap: *const Heap, ref: Ref) ArrayError!Value {
     // Not observable (only 0..len is ever read, and the GC will trace only
     // 0..len); it just keeps the live storage tidy. Storage abandoned by a
     // grow still holds old elements, refs included, until the GC frees it.
-    s[obj.len - 1] = .{ .tag = Slot.nil, .payload = 0 };
+    s[obj.len - 1] = .{ .tag = .nil, .as = .{ .raw = 0 } };
     obj.len -= 1;
     return value;
 }
