@@ -210,4 +210,38 @@ pub fn build(b: *std.Build) void {
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
     addCTest(b, lib, target, optimize);
+    addWasm(b, optimize);
+}
+
+/// `zig build wasm`: minivm.wasm and its JS wrapper in zig-out/js, for
+/// Node.js and browsers. `zig build test-js` runs the JS tests on it (needs
+/// `node` on the PATH).
+fn addWasm(b: *std.Build, optimize: std.builtin.OptimizeMode) void {
+    const wasm = b.addExecutable(.{
+        .name = "minivm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            // Debug builds are big and slow in wasm. ReleaseSmall unless asked.
+            .optimize = if (optimize == .debug) .small else optimize,
+            .strip = true, // no debug info: it would be most of the file
+        }),
+    });
+    wasm.entry = .disabled; // a library: no main
+    wasm.rdynamic = true; // export every `export fn`
+    wasm.import_symbols = true; // env.minivm_host_call comes from JS
+
+    const install_wasm = b.addInstallFileWithDir(wasm.getEmittedBin(), .{ .custom = "js" }, "minivm.wasm");
+    const install_js = b.addInstallFileWithDir(b.path("js/minivm.mjs"), .{ .custom = "js" }, "minivm.mjs");
+    const step = b.step("wasm", "Build minivm.wasm and its JS wrapper into zig-out/js");
+    step.dependOn(&install_wasm.step);
+    step.dependOn(&install_js.step);
+
+    // Both paths are build-graph files, so this works from any directory
+    // and with any prefix, and always tests the wasm just built.
+    const run_js = b.addSystemCommand(&.{"node"});
+    run_js.addFileArg(b.path("js/test.mjs"));
+    run_js.addFileArg(wasm.getEmittedBin());
+    const test_js = b.step("test-js", "Run the JS tests on the wasm build (needs node)");
+    test_js.dependOn(&run_js.step);
 }

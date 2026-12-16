@@ -74,7 +74,8 @@ enum {
 };
 
 /* Bytes a buffer needs for `config` (may be NULL) with `region_size` bytes
- * left for the program and the heap. Any buffer address works. */
+ * left for the program and the heap. Any buffer address works. SIZE_MAX
+ * if that doesn't fit in a size_t. */
 size_t minivm_buffer_size(const MiniVmConfig *config, size_t region_size);
 
 /* Sets up a VM in `buffer`. The host owns the buffer and keeps it while it

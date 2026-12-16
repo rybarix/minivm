@@ -1,0 +1,457 @@
+// minivm for JavaScript: runs guest programs in minivm.wasm, with host
+// functions that may be async.
+//
+//   import { loadMiniVm } from "./minivm.mjs";
+//   const minivm = await loadMiniVm()
+//   const vm = minivm.createVm({ memory: 1 << 20, fuel: 1_000_000 })
+//   vm.load(moduleBytes)
+//   vm.setHost([async (url) => (await fetch(url)).status])
+//   const [result] = await vm.run()
+//
+// A host function that returns a Promise suspends the guest. `run` awaits
+// it and resumes the guest with its value, so many VMs can wait on I/O at
+// once while Node keeps running.
+//
+// Values: null/undefined are nil, booleans are booleans, integers (numbers
+// with no fraction, or BigInts) are integers, other numbers are floats
+// (`{ float: 2 }` forces a float). Arrays are copied in and out. Guest
+// integers come back as numbers, or as BigInts beyond 2^53.
+
+const SLOT = 16;
+const MAX_VALUES = 255; // most arguments a call can have
+const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4 };
+const STATES = ["ready", "running", "suspended", "finished", "trapped"];
+const HOST_RETURNED = 0;
+const HOST_SUSPENDED = 1;
+const HOST_FAILED = 2;
+const U64_MAX = 2n ** 64n - 1n;
+
+// wasm32 hands pointers and u32/usize results to JS as signed i32s, so
+// anything at or above 2 GiB comes out negative. `u32` reads them back.
+const u32 = (n) => n >>> 0;
+
+/** `n` as a u32 argument, or a RangeError naming `what`. */
+function checkU32(n, what) {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError(`${what} must be a u32, got ${n}`);
+  return n;
+}
+
+export const opcodes = {
+  halt: 0x00, nop: 0x01, add: 0x02, sub: 0x03, mul: 0x04, div: 0x05, mod: 0x06,
+  band: 0x07, bor: 0x08, bxor: 0x09, goto: 0x0a, if_false_goto: 0x0b, call: 0x0c,
+  ret: 0x0d, push_const: 0x0e, load_local: 0x0f, store_local: 0x10, eq: 0x11,
+  ne: 0x12, lt: 0x13, le: 0x14, gt: 0x15, ge: 0x16, array_new: 0x17,
+  array_len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
+  array_pop: 0x1c, dup: 0x1d, drop: 0x1e, call_host: 0x20,
+};
+
+/** Fuel as a u64 BigInt. Infinity means no limit. */
+function checkFuel(n) {
+  if (n === Infinity) return U64_MAX;
+  const b = typeof n === "bigint" ? n : Number.isInteger(n) ? BigInt(n) : undefined;
+  if (b === undefined || b < 0n || b > U64_MAX) throw new RangeError(`fuel must be an integer in 0..2^64-1 or Infinity, got ${n}`);
+  return b;
+}
+
+/** One instruction: the opcode in the low byte, a 24-bit operand above it
+ * (jump offsets may be negative). */
+export function ins(op, imm = 0) {
+  const code = opcodes[op];
+  if (code === undefined) throw new TypeError(`unknown opcode ${op}`);
+  return (code | ((imm & 0xffffff) << 8)) >>> 0;
+}
+
+/** The guest trapped. `trap` is the trap's name, `ip` the instruction. */
+export class MiniVmTrap extends Error {
+  constructor(trap, ip, cause) {
+    super(`guest trapped: ${trap} at ip ${ip}`, cause === undefined ? undefined : { cause });
+    this.name = "MiniVmTrap";
+    this.trap = trap;
+    this.ip = ip;
+  }
+}
+
+/** A call the VM rejected (a bad module, a run while one is suspended...). */
+export class MiniVmError extends Error {
+  constructor(code, message) {
+    super(message ?? code);
+    this.name = "MiniVmError";
+    this.code = code;
+  }
+}
+
+/** Writes a module in minivm's binary format (src/vm/module.zig).
+ * functions: { entryIp, arity, returnCount, locals, maxOperands }
+ * imports:   { arity, returnCount }
+ * constants: null, booleans, integers, floats
+ * code:      numbers from `ins` */
+export function encodeModule({ code = [], functions = [], constants = [], imports = [] }) {
+  const len = 24 + imports.length * 2 + functions.length * 12 + constants.length * SLOT + code.length * 4;
+  const bytes = new Uint8Array(len);
+  const dv = new DataView(bytes.buffer);
+  let at = 0;
+  const u8 = (v) => { dv.setUint8(at, v); at += 1; };
+  const u16 = (v) => { dv.setUint16(at, v, true); at += 2; };
+  const u32 = (v) => { dv.setUint32(at, v, true); at += 4; };
+
+  bytes.set([0x4d, 0x56, 0x4d, 0x00]); // "MVM\0"
+  at = 4;
+  u16(1); // version
+  u16(0);
+  u32(imports.length);
+  u32(functions.length);
+  u32(constants.length);
+  u32(code.length);
+  for (const i of imports) { u8(i.arity); u8(i.returnCount); }
+  for (const f of functions) {
+    u32(f.entryIp); u8(f.arity); u8(f.returnCount); u16(f.locals ?? f.arity); u16(f.maxOperands); u16(0);
+  }
+  for (const c of constants) {
+    const { tag, bits } = scalarBits(c);
+    if (tag === TAG.array) throw new TypeError("constants must be scalars");
+    u8(tag);
+    at += 7;
+    dv.setBigUint64(at, bits, true);
+    at += 8;
+  }
+  for (const i of code) u32(i);
+  return bytes;
+}
+
+/** A scalar's tag and 64-bit payload, or tag array for JS arrays. */
+function scalarBits(v) {
+  if (v === null || v === undefined) return { tag: TAG.nil, bits: 0n };
+  if (typeof v === "boolean") return { tag: TAG.boolean, bits: v ? 1n : 0n };
+  if (typeof v === "bigint") return { tag: TAG.integer, bits: BigInt.asUintN(64, v) };
+  if (typeof v === "number" && Number.isSafeInteger(v)) return { tag: TAG.integer, bits: BigInt.asUintN(64, BigInt(v)) };
+  const f = typeof v === "number" ? v : typeof v?.float === "number" ? v.float : undefined;
+  if (f !== undefined) {
+    const dv = new DataView(new ArrayBuffer(8));
+    dv.setFloat64(0, f, true);
+    return { tag: TAG.float, bits: dv.getBigUint64(0, true) };
+  }
+  if (Array.isArray(v)) return { tag: TAG.array, bits: 0n };
+  throw new TypeError(`minivm can't hold ${typeof v} values`);
+}
+
+/** Loads minivm.wasm from a path, URL or bytes (by default, the file next to this one). */
+export async function loadMiniVm(wasm = new URL("./minivm.wasm", import.meta.url)) {
+  let bytes = wasm;
+  if (!(wasm instanceof Uint8Array || wasm instanceof ArrayBuffer)) {
+    const { readFile } = await import("node:fs/promises");
+    bytes = await readFile(wasm);
+  }
+  const vms = new Map(); // VM pointer -> MiniVm, for routing host calls
+  const { instance } = await WebAssembly.instantiate(bytes, {
+    env: {
+      minivm_host_call: (ctx, vm, index, args, nargs, results, nresults) =>
+        vms.get(u32(vm))?._hostCall(index, u32(args), nargs, u32(results), nresults) ?? HOST_FAILED,
+    },
+  });
+  const rt = new Runtime(instance.exports, vms);
+  return { createVm: (options) => rt.createVm(options) };
+}
+
+class Runtime {
+  constructor(exports, vms) {
+    this.x = exports;
+    this.vms = vms;
+  }
+
+  // Views go stale when wasm memory grows: always make fresh ones.
+  dv() { return new DataView(this.x.memory.buffer); }
+  u8() { return new Uint8Array(this.x.memory.buffer); }
+
+  alloc(len) {
+    const ptr = u32(this.x.minivm_alloc(len));
+    if (ptr === 0) throw new MiniVmError("OutOfMemory", "out of wasm memory");
+    return ptr;
+  }
+
+  errorName(code) {
+    const ptr = u32(this.x.minivm_error_name(code));
+    const u8 = this.u8();
+    let end = ptr;
+    while (u8[end] !== 0) end++;
+    return new TextDecoder().decode(u8.subarray(ptr, end));
+  }
+
+  createVm({ memory = 1 << 20, stackSize = 0, frameCount = 0, gcWorklistSize = 0, fuel, gcStress = false, host = [] } = {}) {
+    checkU32(memory, "memory");
+    checkU32(stackSize, "stackSize");
+    checkU32(frameCount, "frameCount");
+    checkU32(gcWorklistSize, "gcWorklistSize");
+    if (fuel !== undefined) fuel = checkFuel(fuel);
+
+    // Arguments and results, plus two slots for API calls in between. It
+    // holds the config while the VM is set up.
+    const scratchLen = (MAX_VALUES + 2) * SLOT;
+    const scratch = this.alloc(scratchLen);
+    const dv = this.dv();
+    dv.setUint32(scratch, stackSize, true);
+    dv.setUint32(scratch + 4, frameCount, true);
+    dv.setUint32(scratch + 8, gcWorklistSize, true);
+    const size = u32(this.x.minivm_buffer_size(scratch, memory));
+    let buffer = 0;
+    try {
+      buffer = this.alloc(size); // throws for a size that saturated
+      const ptr = u32(this.x.minivm_create(buffer, size, scratch));
+      if (ptr === 0) throw new MiniVmError("OutOfMemory", "buffer too small");
+      const vm = new MiniVm(this, ptr, buffer, size, scratch, scratchLen);
+      this.vms.set(ptr, vm);
+      if (fuel !== undefined) this.x.minivm_set_fuel(ptr, fuel);
+      if (gcStress) this.x.minivm_set_gc_stress(ptr, 1);
+      vm.setHost(host);
+      return vm;
+    } catch (e) {
+      if (buffer !== 0) this.x.minivm_free(buffer, size);
+      this.x.minivm_free(scratch, scratchLen);
+      throw e;
+    }
+  }
+}
+
+class MiniVm {
+  constructor(rt, ptr, buffer, size, scratch, scratchLen) {
+    this.rt = rt;
+    this.x = rt.x;
+    this.ptr = ptr;
+    this.buffer = buffer;
+    this.size = size;
+    this.scratch = scratch; // MAX_VALUES slots for arguments and results
+    this.tmp = scratch + MAX_VALUES * SLOT; // 2 slots for API calls
+    this.scratchLen = scratchLen;
+    this.host = [];
+    this.pending = null; // { promise, nresults } while suspended
+    this.hostError = undefined; // what the last failed host function threw
+    this.active = false; // a run is in progress (running or suspended)
+  }
+
+  /** Throws unless the VM is alive and no run is in progress. A run owns
+   * the VM from start to end, even while it awaits a host Promise. */
+  idle() {
+    this.alive();
+    if (this.active) throw new MiniVmError("NotReady", "a run is in progress");
+  }
+
+  alive() {
+    if (this.ptr === 0) throw new MiniVmError("Disposed", "the VM was disposed");
+  }
+
+  /** Installs a module (Uint8Array). Throws MiniVmError if it's malformed,
+   * which leaves the VM without a program. */
+  load(bytes) {
+    this.idle();
+    const len = Math.max(bytes.length, 1);
+    const p = this.rt.alloc(len);
+    let code;
+    try {
+      this.rt.u8().set(bytes, p);
+      code = this.x.minivm_load(this.ptr, p, bytes.length);
+    } finally {
+      this.x.minivm_free(p, len);
+    }
+    if (code !== 0) throw new MiniVmError(this.rt.errorName(code));
+  }
+
+  /** The host functions, by import index. Each gets the guest's arguments
+   * and returns its result (one value), its results (an array, when the
+   * import returns 0 or 2+ values), or a Promise of them. Throwing, or a
+   * rejected Promise, ends the run with a HostError trap. For failures the
+   * guest should handle, return a value instead, e.g. [ok, value]. */
+  setHost(functions) {
+    this.host = functions;
+  }
+
+  get state() { return this.ptr === 0 ? "disposed" : STATES[this.x.minivm_state(this.ptr)]; }
+  /** Instructions left, a BigInt (2n ** 64n - 1n when unlimited). */
+  get fuel() { this.alive(); return BigInt.asUintN(64, this.x.minivm_get_fuel(this.ptr)); }
+  /** A number, a BigInt, or Infinity for no limit. */
+  set fuel(n) { this.alive(); this.x.minivm_set_fuel(this.ptr, checkFuel(n)); }
+  get gcRuns() { this.alive(); return Number(BigInt.asUintN(64, this.x.minivm_gc_runs(this.ptr))); }
+  get heapSize() { this.alive(); return u32(this.x.minivm_heap_size(this.ptr)); }
+
+  /** Back to ready with an empty heap. `run` does this itself after a
+   * finished or trapped run. Refused while a run is in progress. */
+  reset() {
+    this.idle();
+    this.x.minivm_reset(this.ptr);
+    this.pending = null;
+  }
+
+  /** Frees the VM's wasm memory. The VM can't be used afterwards, and
+   * disposing again does nothing. A suspended run ends: it rejects with
+   * MiniVmError Disposed once its host Promise settles. Refused from inside
+   * a host function, where the guest still runs on this memory. */
+  dispose() {
+    if (this.ptr === 0) return;
+    if (this.state === "running") throw new MiniVmError("NotReady", "can't dispose a VM from its own host function");
+    this.rt.vms.delete(this.ptr);
+    this.x.minivm_free(this.scratch, this.scratchLen);
+    this.x.minivm_free(this.buffer, this.size);
+    this.ptr = 0;
+    this.pending = null;
+  }
+
+  /** Runs function `entry` with `args` (scalars for now) and resolves to
+   * its results. Rejects with MiniVmTrap if the guest traps. */
+  async run(entry = 0, args = []) {
+    this.idle();
+    if (this.state === "finished" || this.state === "trapped") this.reset();
+    if (args.length > MAX_VALUES) throw new MiniVmError("ArityMismatch");
+    this.hostError = undefined;
+    for (let i = 0; i < args.length; i++) {
+      const { tag, bits } = scalarBits(args[i]);
+      if (tag === TAG.array) throw new MiniVmError("NonScalarArgument");
+      this.writeSlot(this.scratch + i * SLOT, tag, bits);
+    }
+    this.active = true;
+    try {
+      return await this.drive(this.x.minivm_run(this.ptr, checkU32(entry, "entry"), this.scratch, args.length));
+    } finally {
+      this.active = false;
+    }
+  }
+
+  /** Answers host Promises until the run ends, then returns its results. */
+  async drive(state) {
+    this.throwIfRejected(false);
+    while (STATES[state] === "suspended") {
+      const { promise, nresults } = this.pending;
+      this.pending = null;
+      let out, failed = false;
+      try {
+        out = await promise;
+      } catch (e) {
+        this.hostError = e;
+        failed = true;
+      }
+      this.alive(); // dispose() during the await ends the run
+      if (failed) {
+        state = this.x.minivm_abort_host_call(this.ptr);
+        break;
+      }
+      try {
+        this.writeResults(this.scratch, out, nresults);
+      } catch (e) {
+        this.hostError = e;
+        state = this.x.minivm_abort_host_call(this.ptr);
+        break;
+      }
+      state = this.x.minivm_resume(this.ptr, this.scratch, nresults);
+      this.throwIfRejected(true);
+    }
+
+    if (STATES[state] === "trapped") {
+      const name = this.rt.errorName(this.x.minivm_error(this.ptr));
+      throw new MiniVmTrap(name, u32(this.x.minivm_trap_ip(this.ptr)), this.hostError);
+    }
+    const results = [];
+    for (let i = 0; i < this.x.minivm_result_count(this.ptr); i++) {
+      this.check(this.x.minivm_result(this.ptr, i, this.tmp));
+      results.push(this.readValue(this.tmp, new Map()));
+    }
+    return results;
+  }
+
+  /** A call the VM refused (it ran nothing, the state didn't change). A
+   * refused resume would leave this run suspended forever, so it's ended. */
+  throwIfRejected(isResume) {
+    const code = this.x.minivm_error(this.ptr);
+    if (code === 0 || this.state === "trapped") return;
+    if (isResume) this.x.minivm_abort_host_call(this.ptr);
+    throw new MiniVmError(this.rt.errorName(code));
+  }
+
+  // --- called from wasm while the guest runs ---
+
+  _hostCall(index, argsPtr, nargs, resultsPtr, nresults) {
+    try {
+      const fn = this.host[index];
+      if (typeof fn !== "function") throw new MiniVmError("ImportMismatch", `no host function for import ${index}`);
+      const args = [];
+      for (let i = 0; i < nargs; i++) args.push(this.readValue(argsPtr + i * SLOT, new Map()));
+      const out = fn(...args);
+      if (typeof out?.then === "function") {
+        this.pending = { promise: out, nresults };
+        return HOST_SUSPENDED;
+      }
+      this.writeResults(resultsPtr, out, nresults);
+      return HOST_RETURNED;
+    } catch (e) {
+      this.hostError = e;
+      return HOST_FAILED;
+    }
+  }
+
+  // --- values ---
+
+  check(code) {
+    if (code !== 0) throw new MiniVmError(this.rt.errorName(code));
+  }
+
+  writeSlot(ptr, tag, bits) {
+    const dv = this.rt.dv();
+    dv.setUint8(ptr, tag);
+    for (let i = 1; i < 8; i++) dv.setUint8(ptr + i, 0);
+    dv.setBigUint64(ptr + 8, bits, true);
+  }
+
+  /** A host function's return value as `n` results at `ptr`. */
+  writeResults(ptr, out, n) {
+    const values = n === 1 ? [out] : out ?? [];
+    if (!Array.isArray(values) || values.length !== n) {
+      throw new TypeError(`host function must return ${n} values`);
+    }
+    // Convert first (that may build guest arrays), then write all.
+    const slots = values.map((v) => this.toGuest(v, new Set()));
+    slots.forEach(({ tag, bits }, i) => this.writeSlot(ptr + i * SLOT, tag, bits));
+  }
+
+  /** A JS value as a guest value. Arrays are built in the guest heap. */
+  toGuest(v, seen) {
+    const s = scalarBits(v);
+    if (s.tag !== TAG.array) return s;
+    if (seen.has(v)) throw new TypeError("cyclic arrays can't be copied into the guest");
+    seen.add(v);
+    this.check(this.x.minivm_array_new(this.ptr, v.length, this.tmp));
+    const handle = Number(this.rt.dv().getBigUint64(this.tmp + 8, true)); // a u32
+    for (const item of v) {
+      const { tag, bits } = this.toGuest(item, seen);
+      this.writeSlot(this.tmp + SLOT, tag, bits);
+      this.check(this.x.minivm_array_push(this.ptr, handle, this.tmp + SLOT));
+    }
+    seen.delete(v);
+    return { tag: TAG.array, bits: BigInt(handle) };
+  }
+
+  /** The guest value at `ptr` as a JS value. Arrays are copied out. */
+  readValue(ptr, copies) {
+    const dv = this.rt.dv();
+    const tag = dv.getUint8(ptr);
+    const bits = dv.getBigUint64(ptr + 8, true);
+    switch (tag) {
+      case TAG.nil: return null;
+      case TAG.boolean: return bits !== 0n;
+      case TAG.float: return dv.getFloat64(ptr + 8, true);
+      case TAG.integer: {
+        const i = dv.getBigInt64(ptr + 8, true);
+        return i >= BigInt(Number.MIN_SAFE_INTEGER) && i <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(i) : i;
+      }
+      case TAG.array: {
+        const handle = Number(bits);
+        if (copies.has(handle)) return copies.get(handle); // cycles come out as cycles
+        const out = [];
+        copies.set(handle, out);
+        this.check(this.x.minivm_array_len(this.ptr, handle, this.tmp));
+        const len = this.rt.dv().getUint32(this.tmp, true);
+        for (let i = 0; i < len; i++) {
+          this.check(this.x.minivm_array_get(this.ptr, handle, i, this.tmp));
+          out.push(this.readValue(this.tmp, copies));
+        }
+        return out;
+      }
+    }
+    throw new MiniVmError("IllegalRef", `unknown value tag ${tag}`);
+  }
+}

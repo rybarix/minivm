@@ -1,0 +1,275 @@
+// Tests for minivm.mjs on the wasm build. Run with `zig build test-js`,
+// which runs `node js/test.mjs <path to minivm.wasm>`.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { loadMiniVm, encodeModule, ins, MiniVmTrap, MiniVmError } from "./minivm.mjs";
+
+const wasmPath = process.argv[2];
+if (!wasmPath) throw new Error("usage: node js/test.mjs <minivm.wasm> (or `zig build test-js`)");
+const minivm = await loadMiniVm(wasmPath);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One function, no arguments, `returnCount` results. */
+function program(code, { constants = [], imports = [], locals = 0, maxOperands = 4, returnCount = 1 } = {}) {
+  return encodeModule({
+    code,
+    constants,
+    imports,
+    functions: [{ entryIp: 0, arity: 0, returnCount, locals, maxOperands }],
+  });
+}
+
+// r = fetch([7]), return r[0] + r[1]
+const fetchProgram = program(
+  [
+    ins("array_new", 1), ins("dup"), ins("push_const", 0), ins("array_push"), ins("call_host", 0),
+    ins("store_local", 0), ins("load_local", 0), ins("push_const", 1), ins("array_get"),
+    ins("load_local", 0), ins("push_const", 2), ins("array_get"), ins("add"), ins("ret"),
+  ],
+  { constants: [7, 0, 1], imports: [{ arity: 1, returnCount: 1 }], locals: 1 },
+);
+
+test("a host function answers right away", async () => {
+  const vm = minivm.createVm({
+    host: [(a, b) => a + b],
+  });
+  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_host", 0), ins("ret")], {
+    constants: [2, 40],
+    imports: [{ arity: 2, returnCount: 1 }],
+  }));
+  assert.deepEqual(await vm.run(), [42]);
+  vm.dispose();
+});
+
+test("an async host function suspends the guest until it resolves", async () => {
+  const seen = [];
+  const vm = minivm.createVm({
+    host: [
+      async (request) => {
+        seen.push(request); // arrays arrive copied out of the guest
+        await sleep(5);
+        return [request[0], 100]; // and go back in as a new guest array
+      },
+    ],
+  });
+  vm.load(fetchProgram);
+  assert.deepEqual(await vm.run(), [107]);
+  assert.deepEqual(seen, [[7]]);
+  vm.dispose();
+});
+
+test("many VMs wait on I/O at once", async () => {
+  const delays = [30, 10, 20];
+  const order = [];
+  const vms = delays.map((ms, i) =>
+    minivm.createVm({
+      host: [
+        async (request) => {
+          await sleep(ms);
+          order.push(i);
+          return [request[0], i * 1000];
+        },
+      ],
+    }),
+  );
+  for (const vm of vms) vm.load(fetchProgram);
+
+  const results = await Promise.all(vms.map((vm) => vm.run()));
+  assert.deepEqual(results, [[7], [1007], [2007]]);
+  assert.deepEqual(order, [1, 2, 0]); // finished in delay order, not start order
+  for (const vm of vms) vm.dispose();
+});
+
+test("a failure the guest handles is a value, not a trap", async () => {
+  // ok, value = fetch(), return value if ok else -value
+  const vm = minivm.createVm({ host: [async () => [false, 404]] });
+  vm.load(program(
+    [
+      ins("call_host", 0), ins("store_local", 1), ins("store_local", 0), // ok, value
+      ins("load_local", 0), ins("if_false_goto", 2), ins("load_local", 1), ins("ret"),
+      ins("push_const", 0), ins("load_local", 1), ins("sub"), ins("ret"), // 0 - value
+    ],
+    { constants: [0], imports: [{ arity: 0, returnCount: 2 }], locals: 2 },
+  ));
+  assert.deepEqual(await vm.run(), [-404]);
+  vm.dispose();
+});
+
+test("a throwing or rejecting host function ends the run with HostError", async () => {
+  for (const fn of [
+    () => { throw new Error("boom"); },
+    async () => { await sleep(1); throw new Error("boom"); },
+  ]) {
+    const vm = minivm.createVm({ host: [fn] });
+    vm.load(fetchProgram);
+    await assert.rejects(vm.run(), (e) => {
+      assert.ok(e instanceof MiniVmTrap);
+      assert.equal(e.trap, "HostError");
+      assert.equal(e.ip, 4); // the call_host
+      assert.equal(e.cause.message, "boom");
+      return true;
+    });
+    vm.dispose();
+  }
+});
+
+test("fuel stops an endless loop", async () => {
+  const vm = minivm.createVm({ fuel: 1000 });
+  vm.load(program([ins("goto", -1)], { returnCount: 0 }));
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmTrap && e.trap === "OutOfFuel");
+  assert.equal(vm.fuel, 0n);
+  vm.dispose();
+});
+
+test("the GC lets a guest allocate far more than its heap", async () => {
+  // for (i = 0, i < 2000, i += 1) array_new(4) and drop it, then return i
+  for (const gcStress of [false, true]) {
+    const vm = minivm.createVm({ memory: 4096, gcStress });
+    vm.load(program(
+      [
+        ins("push_const", 0), ins("store_local", 0),
+        ins("load_local", 0), ins("push_const", 1), ins("lt"), ins("if_false_goto", 7),
+        ins("array_new", 4), ins("drop"),
+        ins("load_local", 0), ins("push_const", 2), ins("add"), ins("store_local", 0),
+        ins("goto", -11),
+        ins("load_local", 0), ins("ret"),
+      ],
+      { constants: [0, 2000, 1], locals: 1 },
+    ));
+    assert.deepEqual(await vm.run(), [2000]);
+    assert.ok(vm.gcRuns > 0, `gcStress=${gcStress}: no collection ran`);
+    vm.dispose();
+  }
+});
+
+test("values cross the boundary intact", async () => {
+  const identity = (x) => x;
+  const vm = minivm.createVm({ host: [identity] });
+  vm.load(program([ins("push_const", 0), ins("call_host", 0), ins("ret")], {
+    constants: [2n ** 62n],
+    imports: [{ arity: 1, returnCount: 1 }],
+  }));
+  assert.deepEqual(await vm.run(), [2n ** 62n]); // beyond 2^53: a BigInt
+  vm.dispose();
+
+  // Nested arrays and every scalar, through a host round trip.
+  const nested = [1, -2.5, true, null, [3, [4]], []];
+  const vm2 = minivm.createVm({ host: [() => nested, (a) => a] });
+  vm2.load(program([ins("call_host", 0), ins("call_host", 1), ins("array_len"), ins("ret")], {
+    imports: [{ arity: 0, returnCount: 1 }, { arity: 1, returnCount: 1 }],
+  }));
+  assert.deepEqual(await vm2.run(), [6]);
+  vm2.dispose();
+});
+
+test("runs again, and refuses a second run while one is suspended", async () => {
+  let release;
+  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  vm.load(fetchProgram);
+
+  const first = vm.run();
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmError && e.code === "NotReady");
+  release([1, 2]);
+  assert.deepEqual(await first, [3]);
+
+  vm.setHost([async () => [10, 20]]);
+  assert.deepEqual(await vm.run(), [30]); // after a finished run, run resets by itself
+  vm.dispose();
+});
+
+test("a malformed module is rejected", () => {
+  const vm = minivm.createVm();
+  const bytes = fetchProgram.slice();
+  bytes[0] = 0x58; // 'X'
+  assert.throws(() => vm.load(bytes), (e) => e instanceof MiniVmError && e.code === "BadMagic");
+  assert.throws(() => vm.load(fetchProgram.subarray(0, 30)), (e) => e.code === "Truncated");
+  vm.dispose();
+});
+
+test("a suspended run owns the VM: reset and load are refused", async () => {
+  let release;
+  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  vm.load(fetchProgram);
+  const first = vm.run();
+  assert.throws(() => vm.reset(), (e) => e instanceof MiniVmError && e.code === "NotReady");
+  assert.throws(() => vm.load(fetchProgram), (e) => e instanceof MiniVmError && e.code === "NotReady");
+  release([1, 2]);
+  assert.deepEqual(await first, [3]); // the run went on undisturbed
+  vm.reset(); // and once it's over, both work
+  vm.load(fetchProgram);
+  vm.dispose();
+});
+
+test("a host function can't reset, load or dispose its own VM", async () => {
+  for (const act of [(vm) => vm.reset(), (vm) => vm.load(fetchProgram), (vm) => vm.dispose()]) {
+    const vm = minivm.createVm();
+    vm.setHost([() => { act(vm); return [0, 0]; }]);
+    vm.load(fetchProgram);
+    await assert.rejects(vm.run(), (e) => {
+      assert.equal(e.trap, "HostError");
+      assert.equal(e.cause.code, "NotReady");
+      return true;
+    });
+    vm.dispose();
+  }
+});
+
+test("dispose ends a suspended run, and disposing twice does nothing", async () => {
+  let release;
+  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  vm.load(fetchProgram);
+  const run = vm.run();
+  vm.dispose();
+  vm.dispose();
+  assert.equal(vm.state, "disposed");
+  release([1, 2]);
+  await assert.rejects(run, (e) => e instanceof MiniVmError && e.code === "Disposed");
+  assert.throws(() => vm.load(fetchProgram), (e) => e.code === "Disposed");
+
+  // The allocator wasn't handed the same memory twice.
+  const a = minivm.createVm();
+  const b = minivm.createVm();
+  assert.notEqual(a.ptr, b.ptr);
+  a.dispose();
+  b.dispose();
+});
+
+test("fuel is a u64: unlimited by default, checked when set", async () => {
+  const vm = minivm.createVm();
+  assert.equal(vm.fuel, 2n ** 64n - 1n);
+  vm.fuel = 10;
+  assert.equal(vm.fuel, 10n);
+  vm.fuel = Infinity;
+  assert.equal(vm.fuel, 2n ** 64n - 1n);
+  for (const bad of [-1, 1.5, NaN, 2n ** 64n, "5"]) {
+    assert.throws(() => { vm.fuel = bad; }, RangeError);
+  }
+  vm.dispose();
+});
+
+test("sizes must be u32s", () => {
+  assert.throws(() => minivm.createVm({ memory: 2 ** 32 + 64 }), RangeError); // used to wrap to 64
+  assert.throws(() => minivm.createVm({ stackSize: -1 }), RangeError);
+  // The largest region: the buffer size saturates and the allocation fails.
+  assert.throws(() => minivm.createVm({ memory: 2 ** 32 - 1 }), (e) => e.code === "OutOfMemory");
+});
+
+test("VMs above 2 GiB of wasm memory work", async () => {
+  // A wasm32 pointer at or above 2^31 reaches JS as a negative i32. Its own
+  // instance, so the memory goes away with it.
+  const big = await loadMiniVm(wasmPath);
+  const vms = [];
+  let vm;
+  do {
+    vm = big.createVm({ memory: 2 ** 27, host: [(a, b) => a + b] });
+    vms.push(vm);
+  } while (vm.ptr < 2 ** 31);
+  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_host", 0), ins("ret")], {
+    constants: [2, 40],
+    imports: [{ arity: 2, returnCount: 1 }],
+  }));
+  assert.deepEqual(await vm.run(), [42]); // the host call found its VM
+  assert.ok(vm.heapSize > 0);
+  for (const v of vms) v.dispose();
+});

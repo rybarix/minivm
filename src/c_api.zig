@@ -207,16 +207,18 @@ fn report(inst: *Instance, result: ApiError!void) i32 {
 /// aligning each part, so any buffer address works.
 export fn minivm_buffer_size(config: ?*const Config, region_size: usize) usize {
     const c = withDefaults(config);
-    return padded(Instance, 1) +
-        padded(Value, c.stack_size) +
-        padded(Frame, c.frame_count) +
-        padded(Ref, c.gc_worklist_size) +
+    // Saturating: a size too big for the address space comes out as the
+    // largest usize, which no buffer can have.
+    return padded(Instance, 1) +|
+        padded(Value, c.stack_size) +|
+        padded(Frame, c.frame_count) +|
+        padded(Ref, c.gc_worklist_size) +|
         region_size;
 }
 
 /// `n` T's plus the most an allocation of them can lose to alignment.
 fn padded(comptime T: type, n: usize) usize {
-    return n * @sizeOf(T) + @alignOf(T) - 1;
+    return n *| @sizeOf(T) +| (@alignOf(T) - 1);
 }
 
 /// Sets up a VM in `buffer`, which the host owns and must keep until it's
