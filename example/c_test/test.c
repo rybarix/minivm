@@ -81,6 +81,23 @@ static Buf fetch_module(void) {
   return b;
 }
 
+/* fn 0 (a): return a */
+static Buf identity_module(void) {
+  Buf b = {.len = 0};
+  memcpy(b.bytes, "MVM\0", 4);
+  b.len = 4;
+  put_u16(&b, 1); /* version */
+  put_u16(&b, 0);
+  put_u32(&b, 0); /* imports */
+  put_u32(&b, 1); /* functions */
+  put_u32(&b, 0); /* constants */
+  put_u32(&b, 2); /* code */
+  put_u32(&b, 0), put_u8(&b, 1), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 1), put_u16(&b, 0);
+  put_u32(&b, ins(OP_LOAD_LOCAL, 0));
+  put_u32(&b, ins(OP_RET, 0));
+  return b;
+}
+
 /* --- the host --- */
 
 typedef struct {
@@ -196,6 +213,21 @@ int main(void) {
   CHECK(strcmp(minivm_error_name(minivm_load(vm, module.bytes, module.len - 1)), "Truncated") == 0);
   CHECK(minivm_load(vm, module.bytes, module.len) == 0); /* a good one loads again */
   CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_SUSPENDED);
+
+  /* Arrays as a run's argument and result: built while ready, read after. */
+  Buf identity = identity_module();
+  CHECK(minivm_load(vm, identity.bytes, identity.len) == 0);
+  MiniVmValue arg, seven = integer(7), got;
+  CHECK(minivm_array_new(vm, 1, &arg) == 0);
+  CHECK(minivm_array_push(vm, (uint32_t)arg.as.raw, &seven) == 0);
+  CHECK(minivm_run(vm, 0, &arg, 1) == MINIVM_FINISHED);
+  CHECK(minivm_result(vm, 0, &result) == 0);
+  CHECK(result.tag == MINIVM_ARRAY && result.as.raw == arg.as.raw);
+  CHECK(minivm_array_get(vm, (uint32_t)result.as.raw, 0, &got) == 0);
+  CHECK(got.as.integer == 7);
+  minivm_reset(vm);
+  CHECK(minivm_run(vm, 0, &arg, 1) == MINIVM_READY); /* the reset emptied the heap */
+  CHECK(strcmp(last_error(vm), "IllegalRef") == 0);
 
   /* The smallest region the program fits in: below it the load fails, and
    * at it the heap is too small for the guest's first array. */

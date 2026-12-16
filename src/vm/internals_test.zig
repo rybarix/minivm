@@ -167,10 +167,10 @@ test "vm run rejects bad input and stays ready" {
             .expected = RunError.ArityMismatch,
         },
         .{
-            .name = "non-scalar argument",
+            .name = "made-up array argument",
             .index = 0,
             .args = &.{.{ .array = heap_mod.Ref.toRef(8) }},
-            .expected = RunError.NonScalarArgument,
+            .expected = RunError.IllegalRef,
         },
         .{
             .name = "arguments don't fit the stack",
@@ -955,23 +955,36 @@ test "vm without a heap traps on allocation" {
     try t.expectError(VmTrapError.HeapExhausted, vm.run(0, &.{}));
 }
 
-test "vm entry function can't return an array" {
-    // Inside the VM arrays pass between functions freely; only the entry
-    // function's results cross to the host, and those must be scalars.
-    try expectRun(.{
-        .code = &.{ call1, array_len, ret, arrayNew(0), ret },
-        .functions = &.{
-            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
-            .{ .entry_ip = 3, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
-        },
-    }, &.{}, &.{.{ .integer = 0 }});
+test "vm arrays cross run as arguments and results" {
+    // fn(a) { b = [len(a), a], return b }
+    for ([_]bool{ false, true }) |gc_stress| {
+        var stack: [16]Value = undefined;
+        var frames: [4]Frame = undefined;
+        var memory: [512]u8 align(heap_mod.alignment) = undefined;
+        var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .gc_stress = gc_stress, .program = try loadProgram(.{
+            .code = &.{ arrayNew(2), st1, ld1, ld0, array_len, array_push, ld1, ld0, array_push, ld1, ret },
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 1, .locals_count = 2, .max_operands = 3, .return_count = 1 },
+            },
+        }) };
 
-    try expectTrap(.{
-        .code = &.{ arrayNew(0), ret },
-        .functions = &.{
-            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
-        },
-    }, &.{}, VmTrapError.NonScalarResult);
+        // The host builds the argument before the run, plus garbage that
+        // stress mode collects. The argument is rooted from `run` on.
+        const a = try vm.arrayNew(2);
+        try vm.arrayPush(a, .{ .integer = 7 });
+        try vm.arrayPush(a, .{ .integer = 8 });
+        _ = try vm.arrayNew(4);
+
+        try vm.run(0, &.{.{ .array = a }});
+        const r = vm.results().?;
+        try t.expectEqual(1, r.len);
+        const b = r[0].array;
+        try t.expectEqual(2, try vm.arrayLen(b));
+        try t.expect((try vm.arrayGet(b, 0)).equal(.{ .integer = 2 }));
+        try t.expect((try vm.arrayGet(b, 1)).equal(.{ .array = a }));
+        try t.expect((try vm.arrayGet(a, 1)).equal(.{ .integer = 8 }));
+        if (gc_stress) try t.expect(vm.gc_runs > 0);
+    }
 }
 
 /// Constants for the array element tests: two elements, two indexes and

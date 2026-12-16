@@ -273,3 +273,23 @@ test("VMs above 2 GiB of wasm memory work", async () => {
   assert.ok(vm.heapSize > 0);
   for (const v of vms) v.dispose();
 });
+
+test("arrays cross run as arguments and results", async () => {
+  // fn(a, b) { return [b, a], len(a) }, run twice to see the heap reset in between
+  for (const gcStress of [false, true]) {
+    const vm = minivm.createVm({ memory: 4096, gcStress });
+    vm.load(encodeModule({
+      code: [
+        ins("array_new", 2), ins("store_local", 2),
+        ins("load_local", 2), ins("load_local", 1), ins("array_push"),
+        ins("load_local", 2), ins("load_local", 0), ins("array_push"),
+        ins("load_local", 2), ins("load_local", 0), ins("array_len"), ins("ret"),
+      ],
+      functions: [{ entryIp: 0, arity: 2, returnCount: 2, locals: 3, maxOperands: 3 }],
+    }));
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await vm.run(0, [[1, [2.5, null]], "x".length]), [[1, [1, [2.5, null]]], 2]);
+    }
+    vm.dispose();
+  }
+});

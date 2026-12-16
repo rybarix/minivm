@@ -100,9 +100,10 @@ int32_t minivm_state(const MiniVm *vm);
 int32_t minivm_error(const MiniVm *vm);
 const char *minivm_error_name(int32_t code); /* "" for 0 */
 
-/* Runs function `entry`. args may be NULL when nargs is 0. Arguments must be
- * nil, integers, floats or booleans for now. Returns the state afterwards,
- * or the unchanged state when the call was rejected (see minivm_error). */
+/* Runs function `entry`. args may be NULL when nargs is 0. An array
+ * argument is one built with the array API while the VM is MINIVM_READY,
+ * since minivm_reset empties the heap. Returns the state afterwards, or the
+ * unchanged state when the call was rejected (see minivm_error). */
 int32_t minivm_run(MiniVm *vm, uint32_t entry, const MiniVmValue *args, uint32_t nargs);
 
 /* Finishes the host call a suspended VM waits on, with its results, and
@@ -116,6 +117,8 @@ int32_t minivm_resume(MiniVm *vm, const MiniVmValue *results, uint32_t nresults)
 int32_t minivm_abort_host_call(MiniVm *vm);
 
 uint32_t minivm_trap_ip(const MiniVm *vm); /* when MINIVM_TRAPPED */
+/* Results of a finished run. Array results stay readable with the array
+ * API until the next minivm_reset or minivm_load. */
 uint32_t minivm_result_count(const MiniVm *vm);
 int32_t minivm_result(MiniVm *vm, uint32_t index, MiniVmValue *out);
 
@@ -158,7 +161,10 @@ typedef int32_t (*MiniVmHostFn)(void *ctx, MiniVm *vm, uint32_t index,
 void minivm_set_host(MiniVm *vm, MiniVmHostFn dispatcher, void *ctx); /* dispatcher may be NULL */
 
 /*
- * Arrays, for host functions and for the host while the VM is suspended.
+ * Arrays, for host functions, for the host while the VM is suspended, for
+ * a run's arguments and for its results (see minivm_run and minivm_result).
+ * No GC runs outside a run, so handles stay valid until the next run, reset
+ * or load. During a run, only those the guest can reach stay valid.
  * An array is passed as its handle: `as.raw` of a MINIVM_ARRAY value. Every
  * call is checked like the guest's own instructions, so a bad handle fails
  * with IllegalRef. Each returns an error code. These never collect garbage,

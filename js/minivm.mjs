@@ -293,18 +293,17 @@ class MiniVm {
     this.pending = null;
   }
 
-  /** Runs function `entry` with `args` (scalars for now) and resolves to
-   * its results. Rejects with MiniVmTrap if the guest traps. */
+  /** Runs function `entry` with `args` and resolves to its results.
+   * Arrays are copied in and out, like for host functions. Rejects with
+   * MiniVmTrap if the guest traps. */
   async run(entry = 0, args = []) {
     this.idle();
     if (this.state === "finished" || this.state === "trapped") this.reset();
     if (args.length > MAX_VALUES) throw new MiniVmError("ArityMismatch");
     this.hostError = undefined;
-    for (let i = 0; i < args.length; i++) {
-      const { tag, bits } = scalarBits(args[i]);
-      if (tag === TAG.array) throw new MiniVmError("NonScalarArgument");
-      this.writeSlot(this.scratch + i * SLOT, tag, bits);
-    }
+    // Built in the heap of the ready VM, and rooted once the run starts.
+    const slots = args.map((v) => this.toGuest(v, new Set()));
+    slots.forEach(({ tag, bits }, i) => this.writeSlot(this.scratch + i * SLOT, tag, bits));
     this.active = true;
     try {
       return await this.drive(this.x.minivm_run(this.ptr, checkU32(entry, "entry"), this.scratch, args.length));

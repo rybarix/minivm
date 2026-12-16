@@ -466,9 +466,6 @@ pub const VmTrapError = error{
     /// A host function returned an error, or the host ended a suspended
     /// call with `abortHostCall`.
     HostError,
-    /// The entry function returned something other than nil, integer,
-    /// float or boolean. Heap values can't leave the VM until copy-out exists.
-    NonScalarResult,
     /// The VM already trapped. Traps are terminal; nothing runs after one.
     Trapped,
 };
@@ -480,16 +477,14 @@ pub const RunError = error{
     NotReady,
     /// `args.len` differs from the entry function's arity.
     ArityMismatch,
-    /// Only nil, integer, float and boolean cross the host boundary for now.
-    NonScalarArgument,
     /// An import has no host function at its index, or their signatures differ.
     ImportMismatch,
     /// `resumeWith` / `abortHostCall` only work on a SUSPENDED VM.
     NotSuspended,
 } || VmTrapError;
 
-/// Values that can cross the host <-> VM boundary as-is: they carry no
-/// pointers. We eventually implement serialization of complex types between host and VM.
+/// Values that carry no heap ref, the only kind a constant can be: a
+/// program outlives every heap.
 fn isScalar(value: Value) bool {
     return switch (value) {
         .nil, .integer, .float, .boolean => true,
@@ -615,13 +610,7 @@ pub const Vm = struct {
         const ops = try vm.frameOperands(callee);
         if (ops.count() != n) return VmTrapError.ReturnCountMismatch;
 
-        if (vm.fp == 1) {
-            const run_results = ops.storage[ops.sp - n .. ops.sp];
-            for (run_results) |value| {
-                if (!isScalar(value)) return VmTrapError.NonScalarResult;
-            }
-            return vm.finishRun(run_results);
-        }
+        if (vm.fp == 1) return vm.finishRun(ops.storage[ops.sp - n .. ops.sp]);
 
         const caller = &vm.frames[vm.fp - 2];
 
@@ -657,7 +646,8 @@ pub const Vm = struct {
 
     /// Starts a run: calls function `index` of the program with `args` and
     /// executes until the run finishes or traps. Read results with `results()`.
-    /// Only works on a READY VM. Arguments must be scalars.
+    /// Only works on a READY VM. An array argument must be one the host built
+    /// with the array API since the last reset: the run roots it from here on.
     /// Bounded by `fuel`: an endless loop traps with OutOfFuel.
     pub fn run(vm: *Vm, index: usize, args: []const Value) RunError!void {
         if (vm.state != .ready) return RunError.NotReady;
@@ -666,7 +656,7 @@ pub const Vm = struct {
         const entry = vm.program.functions[index];
         if (args.len != entry.arity) return RunError.ArityMismatch;
         for (args) |arg| {
-            if (!isScalar(arg)) return RunError.NonScalarArgument;
+            try vm.checkHostValue(arg);
         }
         if (args.len > vm.stack.len) return RunError.StackOverflow;
 
@@ -697,8 +687,8 @@ pub const Vm = struct {
     }
 
     /// The entry function's results once the run has finished, null before.
-    /// Empty after `halt`. Always scalars: `ret` from the entry frame traps
-    /// with NonScalarResult otherwise.
+    /// Empty after `halt`. Arrays among them stay readable with the array
+    /// API until the next reset, since no GC runs on a finished VM.
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];

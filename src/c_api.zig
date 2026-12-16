@@ -139,7 +139,6 @@ const error_names = [_][:0]const u8{
     "NotReady",
     "NotSuspended",
     "ArityMismatch",
-    "NonScalarArgument",
     "ImportMismatch",
     // traps
     "IllegalInstruction",
@@ -160,7 +159,6 @@ const error_names = [_][:0]const u8{
     "HeapExhausted",
     "IllegalRef",
     "IndexOutOfBounds",
-    "NonScalarResult",
     "Trapped",
     "OutOfFuel",
     "IllegalImport",
@@ -454,8 +452,9 @@ fn dispatch(inst: *Instance, index: u32, args: []const Slot, results: []Slot) i3
 
 // --- host API: arrays ---
 //
-// For host functions and for the host while the VM is suspended. Arrays
-// are passed as their handle (`MiniVmValue.as.raw` of an array value).
+// For host functions, for the host while the VM is suspended, to build a
+// run's arguments (after a reset) and to read its results (until the next
+// reset). Arrays are passed as their handle (`MiniVmValue.as.raw` of an array value).
 // Each returns an error code (0: done).
 
 export fn minivm_array_new(inst: *Instance, capacity: u32, out: *Slot) i32 {
