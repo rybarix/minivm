@@ -40,10 +40,6 @@ pub const Kind = enum(u8) {
     array,
     /// Storage for an array's elements: a run of Slots.
     values,
-    /// Reserved for heap strings (not implemented yet).
-    string,
-    /// Reserved for heap hashmaps (not implemented yet).
-    map,
     _,
 };
 
@@ -137,7 +133,7 @@ pub const Heap = struct {
         if (h.len < header_len or h.len > heap.top - start or h.len % alignment != 0)
             return HeapError.IllegalRef;
         switch (h.kind) {
-            .array, .values, .string, .map => {},
+            .array, .values => {},
             _ => return HeapError.IllegalRef,
         }
         switch (h.color) {

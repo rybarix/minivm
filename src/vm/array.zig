@@ -64,16 +64,16 @@ pub fn get(heap: *const Heap, ref: Ref, index: i64) ArrayError!Value {
 }
 
 pub fn set(heap: *const Heap, ref: Ref, index: i64, value: Value) ArrayError!void {
-    const slot = try Slot.encode(value);
+    const slot = Slot.encode(value);
     const obj = try object(heap, ref);
     const i = try checkedIndex(obj, index);
     (try slots(heap, obj))[i] = slot;
 }
 
 /// Appends `value`, growing the storage when it's full. A failed push
-/// (HeapExhausted, TypeMismatch) leaves the array unchanged.
+/// (e.g. HeapExhausted) leaves the array unchanged.
 pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
-    const slot = try Slot.encode(value);
+    const slot = Slot.encode(value);
     const obj = try object(heap, ref);
 
     if (obj.len == obj.cap) {

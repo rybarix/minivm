@@ -63,7 +63,7 @@ pub const Program = struct {
     /// Indexed by `call imm24`.
     functions: []const FnProto = &.{},
     /// Indexed by `push_const imm24`. Scalars only for now; `loadProgram`
-    /// rejects anything else (a string here would carry a host pointer).
+    /// rejects anything else (an array ref means nothing before the program runs).
     constants: []const Value = &.{},
 };
 
@@ -426,7 +426,7 @@ pub const RunError = error{
 fn isScalar(value: Value) bool {
     return switch (value) {
         .nil, .integer, .float, .boolean => true,
-        .string, .hashmap, .array => false,
+        .array => false,
     };
 }
 

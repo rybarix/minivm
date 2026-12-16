@@ -19,10 +19,10 @@ test "slot round-trips every storable value" {
         .{ .array = Ref.toRef(std.math.maxInt(u32)) },
     };
     for (values) |v| {
-        const back = try (try Slot.encode(v)).decode();
+        const back = try Slot.encode(v).decode();
         try t.expectEqual(std.meta.activeTag(v), std.meta.activeTag(back));
         // Bit-exact, so -0.0 and the integer extremes survive.
-        try t.expectEqual((try Slot.encode(v)).as.raw, (try Slot.encode(back)).as.raw);
+        try t.expectEqual(Slot.encode(v).as.raw, Slot.encode(back).as.raw);
     }
 }
 
@@ -40,11 +40,6 @@ test "slot rejects bytes no encoded value can have" {
         .{ .tag = .integer, ._reserved = .{ 0, 0, 0, 1, 0, 0, 0 }, .as = .{ .raw = 0 } }, // reserved bytes set
     };
     for (cases) |slot| try t.expectError(SlotError.IllegalRef, slot.decode());
-}
-
-test "slot refuses values with no heap representation yet" {
-    try t.expectError(SlotError.TypeMismatch, Slot.encode(.{ .string = Ref.toRef(8) }));
-    try t.expectError(SlotError.TypeMismatch, Slot.encode(.{ .hashmap = Ref.toRef(8) }));
 }
 
 test "arrays compare by identity" {
