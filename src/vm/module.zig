@@ -11,7 +11,8 @@
 //!     function_count  u32
 //!     constant_count  u32
 //!     code_count      u32
-//!   imports,   2 bytes each:  arity u8, return_count u8
+//!   imports,   3 bytes each:  arity u8, return_count u8, name_len u8,
+//!                             then name_len bytes of name (see Import.name)
 //!   functions, 12 bytes each: entry_ip u32, arity u8, return_count u8,
 //!                             locals_count u16, max_operands u16, reserved u16 (0)
 //!   constants, 16 bytes each: a Slot (value.zig): tag u8, 7 zero bytes, payload u64
@@ -27,7 +28,7 @@ const internals = @import("./internals.zig");
 const value_mod = @import("./value.zig");
 
 const Program = internals.Program;
-const HostImport = internals.HostImport;
+const Import = internals.Import;
 const FnProto = internals.FnProto;
 const Instruction = internals.Instruction;
 const Value = value_mod.Value;
@@ -37,7 +38,7 @@ pub const magic = "MVM\x00";
 pub const version: u16 = 1;
 
 const header_len = 24;
-const import_len = 2;
+const import_len = 3; // plus the name
 const function_len = 12;
 const constant_len = @sizeOf(Slot);
 const instruction_len = 4;
@@ -65,7 +66,10 @@ pub const ModuleError = error{
 /// A parsed module. Owns its arrays: `program()` borrows them, so the
 /// Module must outlive every VM that runs the program.
 pub const Module = struct {
-    imports: []HostImport,
+    imports: []Import,
+    /// Every import name, each followed by a 0 byte (for C hosts).
+    /// `imports[i].name` slices into it.
+    names: []u8,
     functions: []FnProto,
     constants: []Value,
     code: []Instruction,
@@ -81,6 +85,7 @@ pub const Module = struct {
 
     pub fn deinit(m: *Module, allocator: std.mem.Allocator) void {
         allocator.free(m.imports);
+        allocator.free(m.names);
         allocator.free(m.functions);
         allocator.free(m.constants);
         allocator.free(m.code);
@@ -102,16 +107,28 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) ModuleError!Module
     const constant_count = try r.int(u32);
     const code_count = try r.int(u32);
 
-    // u64 can't overflow: four u32 counts times at most 16.
-    const body_len = @as(u64, import_count) * import_len +
-        @as(u64, function_count) * function_len +
+    // A first walk over the imports finds the names' total length. Each
+    // import takes at least import_len bytes, so a huge count in a short
+    // input stops early with Truncated.
+    const imports_start = r.at;
+    var names_len: usize = 0;
+    for (0..import_count) |_| {
+        const name_len = (try r.take(import_len))[2];
+        _ = try r.take(name_len);
+        names_len += name_len + 1;
+    }
+
+    // u64 can't overflow: three u32 counts times at most 16.
+    const rest_len = @as(u64, function_count) * function_len +
         @as(u64, constant_count) * constant_len +
         @as(u64, code_count) * instruction_len;
-    if (body_len > bytes.len - header_len) return ModuleError.Truncated;
-    if (body_len < bytes.len - header_len) return ModuleError.TrailingBytes;
+    if (rest_len > bytes.len - r.at) return ModuleError.Truncated;
+    if (rest_len < bytes.len - r.at) return ModuleError.TrailingBytes;
 
-    const imports = try allocator.alloc(HostImport, import_count);
+    const imports = try allocator.alloc(Import, import_count);
     errdefer allocator.free(imports);
+    const names = try allocator.alloc(u8, names_len);
+    errdefer allocator.free(names);
     const functions = try allocator.alloc(FnProto, function_count);
     errdefer allocator.free(functions);
     const constants = try allocator.alloc(Value, constant_count);
@@ -120,8 +137,16 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) ModuleError!Module
     errdefer allocator.free(code);
 
     // From here every take() succeeds: the lengths were checked above.
+    r.at = imports_start;
+    var names_at: usize = 0;
     for (imports) |*import| {
-        import.* = .{ .arity = try r.int(u8), .return_count = try r.int(u8) };
+        const arity = try r.int(u8);
+        const return_count = try r.int(u8);
+        const name = try r.take(try r.int(u8));
+        @memcpy(names[names_at..][0..name.len], name);
+        names[names_at + name.len] = 0;
+        import.* = .{ .name = names[names_at..][0..name.len], .arity = arity, .return_count = return_count };
+        names_at += name.len + 1;
     }
     for (functions) |*f| {
         f.* = .{
@@ -146,11 +171,12 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) ModuleError!Module
         instr.* = .{ .raw = try r.int(u32) };
     }
 
-    return .{ .imports = imports, .functions = functions, .constants = constants, .code = code };
+    return .{ .imports = imports, .names = names, .functions = functions, .constants = constants, .code = code };
 }
 
 pub const EncodeError = error{
-    /// A count doesn't fit the header's u32.
+    /// A count doesn't fit the header's u32, or an import name is longer
+    /// than `max_import_name`.
     TooLarge,
     /// Constants must be scalars (an array ref means nothing outside a run).
     InvalidConstant,
@@ -164,7 +190,12 @@ pub fn encode(allocator: std.mem.Allocator, program: Program) EncodeError![]u8 {
     for (counts) |n| {
         if (n > std.math.maxInt(u32)) return EncodeError.TooLarge;
     }
-    const len = header_len + program.imports.len * import_len + program.functions.len * function_len +
+    var names_len: usize = 0;
+    for (program.imports) |import| {
+        if (import.name.len > internals.max_import_name) return EncodeError.TooLarge;
+        names_len += import.name.len;
+    }
+    const len = header_len + program.imports.len * import_len + names_len + program.functions.len * function_len +
         program.constants.len * constant_len + program.code.len * instruction_len;
 
     const out = try allocator.alloc(u8, len);
@@ -180,6 +211,8 @@ pub fn encode(allocator: std.mem.Allocator, program: Program) EncodeError![]u8 {
     for (program.imports) |import| {
         w.int(u8, import.arity);
         w.int(u8, import.return_count);
+        w.int(u8, @intCast(import.name.len));
+        w.put(import.name);
     }
     for (program.functions) |f| {
         w.int(u32, f.entry_ip);

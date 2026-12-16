@@ -35,6 +35,12 @@ static void put_u64(Buf *b, uint64_t v) {
   put_u32(b, (uint32_t)v);
   put_u32(b, (uint32_t)(v >> 32));
 }
+static void put_import(Buf *b, const char *name, uint8_t arity, uint8_t return_count) {
+  put_u8(b, arity);
+  put_u8(b, return_count);
+  put_u8(b, (uint8_t)strlen(name));
+  for (const char *c = name; *c; c++) put_u8(b, (uint8_t)*c);
+}
 
 /* Instructions: the opcode in the low byte, a 24-bit operand above it. */
 enum {
@@ -45,10 +51,11 @@ enum {
 #define ins(op, imm) ((uint32_t)(op) | ((uint32_t)(imm) << 8))
 
 /* fn 0, no arguments:
- *   r = fetch([7])          import 0 (1 -> 1), the host suspends
- *   return add(r[0], r[1])  import 1 (2 -> 1), the host answers at once
+ *   r = fetch([7])          import 0, "app.fetch" (1 -> 1), the host suspends
+ *   return add(r[0], r[1])  import 1, "app.add" (2 -> 1), the host answers at once
+ * `fetch_name` lets a test swap in another name for import 0.
  */
-static Buf fetch_module(void) {
+static Buf fetch_module(const char *fetch_name) {
   static const uint32_t code[] = {
       ins(OP_ARRAY_NEW, 1), ins(OP_DUP, 0), ins(OP_PUSH_CONST, 0),
       ins(OP_ARRAY_PUSH, 0), ins(OP_CALL_HOST, 0),               /* r = fetch([7]) */
@@ -68,8 +75,8 @@ static Buf fetch_module(void) {
   put_u32(&b, 1); /* functions */
   put_u32(&b, 3); /* constants */
   put_u32(&b, ncode);
-  put_u8(&b, 1), put_u8(&b, 1); /* fetch: 1 -> 1 */
-  put_u8(&b, 2), put_u8(&b, 1); /* add: 2 -> 1 */
+  put_import(&b, fetch_name, 1, 1);
+  put_import(&b, "app.add", 2, 1);
   /* entry_ip, arity, return_count, locals_count, max_operands, reserved */
   put_u32(&b, 0), put_u8(&b, 0), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 3), put_u16(&b, 0);
   for (int i = 0; i < 3; i++) {
@@ -100,25 +107,46 @@ static Buf identity_module(void) {
 
 /* --- the host --- */
 
+/* The host's functions, and which import index each one got. */
+enum { FN_NONE, FN_FETCH, FN_ADD };
+static const char *const fn_names[] = {[FN_FETCH] = "app.fetch", [FN_ADD] = "app.add"};
+
 typedef struct {
+  int bound[16]; /* import index -> FN_* */
   int fetch_calls;
-  int fail; /* answer every call with MINIVM_HOST_FAILED */
+  int fail;     /* answer every call with MINIVM_HOST_FAILED */
+  uint64_t add_cost; /* fuel add charges */
   MiniVmValue request;
 } Host;
+
+/* After a load: look up each import by name. 0 if one has no function. */
+static int bind(Host *host, MiniVm *vm) {
+  uint32_t n = minivm_import_count(vm);
+  if (n > 16) return 0;
+  for (uint32_t i = 0; i < n; i++) {
+    const char *name = minivm_import(vm, i, NULL, NULL);
+    host->bound[i] = FN_NONE;
+    for (int f = FN_FETCH; f <= FN_ADD; f++) {
+      if (strcmp(name, fn_names[f]) == 0) host->bound[i] = f;
+    }
+    if (host->bound[i] == FN_NONE) return 0;
+  }
+  return 1;
+}
 
 static int32_t dispatch(void *ctx, MiniVm *vm, uint32_t index,
                         const MiniVmValue *args, uint32_t nargs,
                         MiniVmValue *results, uint32_t nresults) {
-  (void)vm;
   Host *host = ctx;
   if (host->fail) return MINIVM_HOST_FAILED;
-  switch (index) {
-  case 0: /* fetch(request): answered later */
+  switch (host->bound[index]) {
+  case FN_FETCH: /* fetch(request): answered later */
     host->fetch_calls++;
     host->request = args[0];
     return MINIVM_HOST_SUSPENDED;
-  case 1: /* add(a, b) */
+  case FN_ADD: /* add(a, b) */
     if (nargs != 2 || nresults != 1) return MINIVM_HOST_FAILED;
+    minivm_charge_fuel(vm, host->add_cost); /* out of fuel: the run traps next */
     results[0].tag = MINIVM_INTEGER;
     results[0].as.integer = args[0].as.integer + args[1].as.integer;
     return MINIVM_HOST_RETURNED;
@@ -135,7 +163,7 @@ static MiniVmValue integer(int64_t i) {
 static const char *last_error(MiniVm *vm) { return minivm_error_name(minivm_error(vm)); }
 
 int main(void) {
-  Buf module = fetch_module();
+  Buf module = fetch_module("app.fetch");
   Host host = {0};
 
   /* One buffer is all the memory the VM gets. */
@@ -147,6 +175,12 @@ int main(void) {
   CHECK(minivm_heap_size(vm) >= 64 * 1024 - 8); /* no program yet: the whole region */
   CHECK(minivm_load(vm, module.bytes, module.len) == 0);
   CHECK(minivm_heap_size(vm) < 64 * 1024 - 8);  /* the program took its share */
+  uint32_t arity = 0, return_count = 0;
+  CHECK(minivm_import_count(vm) == 2);
+  CHECK(strcmp(minivm_import(vm, 1, &arity, &return_count), "app.add") == 0);
+  CHECK(arity == 2 && return_count == 1);
+  CHECK(minivm_import(vm, 2, NULL, NULL) == NULL);
+  CHECK(bind(&host, vm));
   minivm_set_host(vm, dispatch, &host);
 
   /* The run suspends in fetch. */
@@ -187,7 +221,7 @@ int main(void) {
   CHECK(strcmp(last_error(vm), "IllegalRef") == 0);
   CHECK(minivm_abort_host_call(vm) == MINIVM_TRAPPED);
   CHECK(strcmp(last_error(vm), "HostError") == 0);
-  CHECK(minivm_trap_ip(vm) == 4); /* the call_host */
+  CHECK(minivm_trap_ip(vm) == 4); /* the call_import */
 
   /* A host function that fails ends the run. */
   minivm_reset(vm);
@@ -202,7 +236,28 @@ int main(void) {
   CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_TRAPPED);
   CHECK(strcmp(last_error(vm), "OutOfFuel") == 0);
   CHECK(minivm_get_fuel(vm) == 0);
+
+  /* add charges 1000 fuel: with less, the run traps right after it. */
+  minivm_reset(vm);
+  host.add_cost = 1000;
+  minivm_set_fuel(vm, 1000);
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_SUSPENDED);
+  CHECK(minivm_array_new(vm, 2, &response) == 0);
+  CHECK(minivm_array_push(vm, (uint32_t)response.as.raw, &hundred) == 0);
+  CHECK(minivm_array_push(vm, (uint32_t)response.as.raw, &hundred) == 0);
+  CHECK(minivm_resume(vm, &response, 1) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(vm), "OutOfFuel") == 0);
+  CHECK(minivm_trap_ip(vm) == 13); /* the ret after the call */
+  CHECK(minivm_charge_fuel(vm, 1) != 0);
+  host.add_cost = 0;
   minivm_set_fuel(vm, UINT64_MAX);
+
+  /* std. names are the VM's builtins, and it has none yet. */
+  Buf builtin = fetch_module("std.fetch");
+  CHECK(strcmp(minivm_error_name(minivm_load(vm, builtin.bytes, builtin.len)), "UnknownBuiltin") == 0);
+  Buf bad_name = fetch_module("fetch");
+  CHECK(strcmp(minivm_error_name(minivm_load(vm, bad_name.bytes, bad_name.len)), "InvalidImport") == 0);
+  CHECK(minivm_load(vm, module.bytes, module.len) == 0);
 
   /* A malformed module is rejected and leaves no program. */
   module.bytes[0] = 'X';

@@ -23,20 +23,20 @@ function program(code, { constants = [], imports = [], locals = 0, maxOperands =
 // r = fetch([7]), return r[0] + r[1]
 const fetchProgram = program(
   [
-    ins("array_new", 1), ins("dup"), ins("push_const", 0), ins("array_push"), ins("call_host", 0),
+    ins("array_new", 1), ins("dup"), ins("push_const", 0), ins("array_push"), ins("call_import", 0),
     ins("store_local", 0), ins("load_local", 0), ins("push_const", 1), ins("array_get"),
     ins("load_local", 0), ins("push_const", 2), ins("array_get"), ins("add"), ins("ret"),
   ],
-  { constants: [7, 0, 1], imports: [{ arity: 1, returnCount: 1 }], locals: 1 },
+  { constants: [7, 0, 1], imports: [{ name: "app.fetch", arity: 1, returnCount: 1 }], locals: 1 },
 );
 
 test("a host function answers right away", async () => {
   const vm = minivm.createVm({
-    host: [(a, b) => a + b],
+    host: { "app.add": (a, b) => a + b },
   });
-  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_host", 0), ins("ret")], {
+  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_import", 0), ins("ret")], {
     constants: [2, 40],
-    imports: [{ arity: 2, returnCount: 1 }],
+    imports: [{ name: "app.add", arity: 2, returnCount: 1 }],
   }));
   assert.deepEqual(await vm.run(), [42]);
   vm.dispose();
@@ -45,13 +45,13 @@ test("a host function answers right away", async () => {
 test("an async host function suspends the guest until it resolves", async () => {
   const seen = [];
   const vm = minivm.createVm({
-    host: [
-      async (request) => {
+    host: {
+      "app.fetch": async (request) => {
         seen.push(request); // arrays arrive copied out of the guest
         await sleep(5);
         return [request[0], 100]; // and go back in as a new guest array
       },
-    ],
+    },
   });
   vm.load(fetchProgram);
   assert.deepEqual(await vm.run(), [107]);
@@ -64,13 +64,13 @@ test("many VMs wait on I/O at once", async () => {
   const order = [];
   const vms = delays.map((ms, i) =>
     minivm.createVm({
-      host: [
-        async (request) => {
+      host: {
+        "app.fetch": async (request) => {
           await sleep(ms);
           order.push(i);
           return [request[0], i * 1000];
         },
-      ],
+      },
     }),
   );
   for (const vm of vms) vm.load(fetchProgram);
@@ -83,14 +83,14 @@ test("many VMs wait on I/O at once", async () => {
 
 test("a failure the guest handles is a value, not a trap", async () => {
   // ok, value = fetch(), return value if ok else -value
-  const vm = minivm.createVm({ host: [async () => [false, 404]] });
+  const vm = minivm.createVm({ host: { "app.fetch": async () => [false, 404] } });
   vm.load(program(
     [
-      ins("call_host", 0), ins("store_local", 1), ins("store_local", 0), // ok, value
+      ins("call_import", 0), ins("store_local", 1), ins("store_local", 0), // ok, value
       ins("load_local", 0), ins("if_false_goto", 2), ins("load_local", 1), ins("ret"),
       ins("push_const", 0), ins("load_local", 1), ins("sub"), ins("ret"), // 0 - value
     ],
-    { constants: [0], imports: [{ arity: 0, returnCount: 2 }], locals: 2 },
+    { constants: [0], imports: [{ name: "app.fetch", arity: 0, returnCount: 2 }], locals: 2 },
   ));
   assert.deepEqual(await vm.run(), [-404]);
   vm.dispose();
@@ -101,12 +101,12 @@ test("a throwing or rejecting host function ends the run with HostError", async 
     () => { throw new Error("boom"); },
     async () => { await sleep(1); throw new Error("boom"); },
   ]) {
-    const vm = minivm.createVm({ host: [fn] });
+    const vm = minivm.createVm({ host: { "app.fetch": fn } });
     vm.load(fetchProgram);
     await assert.rejects(vm.run(), (e) => {
       assert.ok(e instanceof MiniVmTrap);
       assert.equal(e.trap, "HostError");
-      assert.equal(e.ip, 4); // the call_host
+      assert.equal(e.ip, 4); // the call_import
       assert.equal(e.cause.message, "boom");
       return true;
     });
@@ -145,19 +145,19 @@ test("the GC lets a guest allocate far more than its heap", async () => {
 
 test("values cross the boundary intact", async () => {
   const identity = (x) => x;
-  const vm = minivm.createVm({ host: [identity] });
-  vm.load(program([ins("push_const", 0), ins("call_host", 0), ins("ret")], {
+  const vm = minivm.createVm({ host: { "app.identity": identity } });
+  vm.load(program([ins("push_const", 0), ins("call_import", 0), ins("ret")], {
     constants: [2n ** 62n],
-    imports: [{ arity: 1, returnCount: 1 }],
+    imports: [{ name: "app.identity", arity: 1, returnCount: 1 }],
   }));
   assert.deepEqual(await vm.run(), [2n ** 62n]); // beyond 2^53: a BigInt
   vm.dispose();
 
   // Nested arrays and every scalar, through a host round trip.
   const nested = [1, -2.5, true, null, [3, [4]], []];
-  const vm2 = minivm.createVm({ host: [() => nested, (a) => a] });
-  vm2.load(program([ins("call_host", 0), ins("call_host", 1), ins("array_len"), ins("ret")], {
-    imports: [{ arity: 0, returnCount: 1 }, { arity: 1, returnCount: 1 }],
+  const vm2 = minivm.createVm({ host: { "app.make": () => nested, "app.identity": (a) => a } });
+  vm2.load(program([ins("call_import", 0), ins("call_import", 1), ins("array_len"), ins("ret")], {
+    imports: [{ name: "app.make", arity: 0, returnCount: 1 }, { name: "app.identity", arity: 1, returnCount: 1 }],
   }));
   assert.deepEqual(await vm2.run(), [6]);
   vm2.dispose();
@@ -165,7 +165,7 @@ test("values cross the boundary intact", async () => {
 
 test("runs again, and refuses a second run while one is suspended", async () => {
   let release;
-  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  const vm = minivm.createVm({ host: { "app.fetch": () => new Promise((r) => { release = r; }) } });
   vm.load(fetchProgram);
 
   const first = vm.run();
@@ -173,7 +173,7 @@ test("runs again, and refuses a second run while one is suspended", async () => 
   release([1, 2]);
   assert.deepEqual(await first, [3]);
 
-  vm.setHost([async () => [10, 20]]);
+  vm.setHost({ "app.fetch": async () => [10, 20] });
   assert.deepEqual(await vm.run(), [30]); // after a finished run, run resets by itself
   vm.dispose();
 });
@@ -189,7 +189,7 @@ test("a malformed module is rejected", () => {
 
 test("a suspended run owns the VM: reset and load are refused", async () => {
   let release;
-  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  const vm = minivm.createVm({ host: { "app.fetch": () => new Promise((r) => { release = r; }) } });
   vm.load(fetchProgram);
   const first = vm.run();
   assert.throws(() => vm.reset(), (e) => e instanceof MiniVmError && e.code === "NotReady");
@@ -204,7 +204,7 @@ test("a suspended run owns the VM: reset and load are refused", async () => {
 test("a host function can't reset, load or dispose its own VM", async () => {
   for (const act of [(vm) => vm.reset(), (vm) => vm.load(fetchProgram), (vm) => vm.dispose()]) {
     const vm = minivm.createVm();
-    vm.setHost([() => { act(vm); return [0, 0]; }]);
+    vm.setHost({ "app.fetch": () => { act(vm); return [0, 0]; } });
     vm.load(fetchProgram);
     await assert.rejects(vm.run(), (e) => {
       assert.equal(e.trap, "HostError");
@@ -217,7 +217,7 @@ test("a host function can't reset, load or dispose its own VM", async () => {
 
 test("dispose ends a suspended run, and disposing twice does nothing", async () => {
   let release;
-  const vm = minivm.createVm({ host: [() => new Promise((r) => { release = r; })] });
+  const vm = minivm.createVm({ host: { "app.fetch": () => new Promise((r) => { release = r; }) } });
   vm.load(fetchProgram);
   const run = vm.run();
   vm.dispose();
@@ -262,12 +262,12 @@ test("VMs above 2 GiB of wasm memory work", async () => {
   const vms = [];
   let vm;
   do {
-    vm = big.createVm({ memory: 2 ** 27, host: [(a, b) => a + b] });
+    vm = big.createVm({ memory: 2 ** 27, host: { "app.add": (a, b) => a + b } });
     vms.push(vm);
   } while (vm.ptr < 2 ** 31);
-  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_host", 0), ins("ret")], {
+  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_import", 0), ins("ret")], {
     constants: [2, 40],
-    imports: [{ arity: 2, returnCount: 1 }],
+    imports: [{ name: "app.add", arity: 2, returnCount: 1 }],
   }));
   assert.deepEqual(await vm.run(), [42]); // the host call found its VM
   assert.ok(vm.heapSize > 0);
@@ -292,4 +292,47 @@ test("arrays cross run as arguments and results", async () => {
     }
     vm.dispose();
   }
+});
+
+test("host functions bind by import name", async () => {
+  const vm = minivm.createVm();
+  vm.load(program([ins("call_import", 0), ins("call_import", 1), ins("sub"), ins("ret")], {
+    imports: [{ name: "app.ten", arity: 0, returnCount: 1 }, { name: "app.three", arity: 0, returnCount: 1 }],
+  }));
+  assert.deepEqual(vm.imports, [
+    { name: "app.ten", arity: 0, returnCount: 1 },
+    { name: "app.three", arity: 0, returnCount: 1 },
+  ]);
+
+  // Order doesn't matter, extra functions are ignored, missing ones are named.
+  vm.setHost({ "app.three": () => 3, "app.unused": () => 0 });
+  await assert.rejects(vm.run(), (e) => e.code === "ImportMismatch" && /app\.ten/.test(e.message));
+  vm.setHost({ "app.three": () => 3, "app.ten": () => 10 });
+  assert.deepEqual(await vm.run(), [7]);
+
+  // std. belongs to the VM: a host can't provide it, and a module can't
+  // import a builtin the VM doesn't have.
+  assert.throws(() => vm.setHost({ "std.string.len": () => 0 }), TypeError);
+  for (const [name, code] of [["std.nope", "UnknownBuiltin"], ["nodots", "InvalidImport"], ["a.b-c", "InvalidImport"]]) {
+    assert.throws(() => vm.load(program([ins("ret")], { returnCount: 0, imports: [{ name, arity: 0, returnCount: 0 }] })),
+      (e) => e instanceof MiniVmError && e.code === code, name);
+  }
+  vm.dispose();
+});
+
+test("host functions charge fuel for their work", async () => {
+  const vm = minivm.createVm();
+  vm.setHost({ "app.work": (n) => (vm.chargeFuel(n), n) });
+  vm.load(program([ins("push_const", 0), ins("call_import", 0), ins("ret")], {
+    constants: [100],
+    imports: [{ name: "app.work", arity: 1, returnCount: 1 }],
+  }));
+  vm.fuel = 103; // 3 instructions + 100
+  assert.deepEqual(await vm.run(), [100]);
+  assert.equal(vm.fuel, 0n);
+
+  vm.fuel = 102;
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmTrap && e.trap === "OutOfFuel" && e.ip === 2);
+  assert.equal(vm.chargeFuel(1), false);
+  vm.dispose();
 });

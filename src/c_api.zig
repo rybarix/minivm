@@ -135,6 +135,7 @@ const error_names = [_][:0]const u8{
     "ProgramTooLarge",
     "InvalidFunction",
     "InvalidImport",
+    "UnknownBuiltin",
     // calls rejected before anything ran
     "NotReady",
     "NotSuspended",
@@ -308,6 +309,24 @@ export fn minivm_set_host(inst: *Instance, dispatcher: ?HostDispatcher, ctx: ?*a
     inst.dispatcher_ctx = ctx;
 }
 
+/// Imports of the loaded program, for binding host functions by name.
+export fn minivm_import_count(inst: *const Instance) u32 {
+    return @intCast(inst.vm.program.imports.len);
+}
+
+/// Import `index`: its name (0-terminated, owned by the VM until the next
+/// load) and signature. NULL if there's no such import. `arity` and
+/// `return_count` may be NULL.
+export fn minivm_import(inst: *const Instance, index: u32, arity: ?*u32, return_count: ?*u32) ?[*:0]const u8 {
+    const imports = inst.vm.program.imports;
+    if (index >= imports.len) return null;
+    const import = imports[index];
+    if (arity) |p| p.* = import.arity;
+    if (return_count) |p| p.* = import.return_count;
+    // module.parse put a 0 after every name.
+    return @ptrCast(import.name.ptr);
+}
+
 // --- running ---
 
 const state_ready: i32 = 0;
@@ -409,6 +428,12 @@ export fn minivm_set_gc_stress(inst: *Instance, on: i32) void {
 
 export fn minivm_gc_runs(inst: *const Instance) u64 {
     return inst.vm.gc_runs;
+}
+
+/// Takes `amount` fuel for a host function's work. OutOfFuel if there
+/// wasn't that much: the run then traps before its next instruction.
+export fn minivm_charge_fuel(inst: *Instance, amount: u64) i32 {
+    return report(inst, inst.vm.chargeFuel(amount));
 }
 
 // --- host calls ---

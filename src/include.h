@@ -128,12 +128,24 @@ int32_t minivm_result(MiniVm *vm, uint32_t index, MiniVmValue *out);
 void minivm_set_fuel(MiniVm *vm, uint64_t fuel);
 uint64_t minivm_get_fuel(const MiniVm *vm);
 
+/* For host functions: takes `amount` fuel for work done on the guest's
+ * behalf, so an expensive call costs like the instructions it replaces.
+ * Returns OutOfFuel if there wasn't that much. The fuel is then 0 and the
+ * run traps before its next instruction (after the resume, if the call
+ * suspends), so the host may stop its work early. */
+int32_t minivm_charge_fuel(MiniVm *vm, uint64_t amount);
+
 /* Testing aid: collect garbage before every allocating instruction. */
 void minivm_set_gc_stress(MiniVm *vm, int32_t on);
 uint64_t minivm_gc_runs(const MiniVm *vm);
 
 /*
  * Host functions.
+ *
+ * A module imports functions by name, like "app.fetch" (dot-separated
+ * segments of letters, digits and `_`). Names starting with "std." are the
+ * VM's builtins, which a host can't provide. After minivm_load, the host
+ * looks up the imports with minivm_import to see which index is which.
  *
  * The guest calls imports by index. All of them go to one dispatcher per VM,
  * which writes exactly `nresults` values into `results` (all nil on entry)
@@ -159,6 +171,13 @@ typedef int32_t (*MiniVmHostFn)(void *ctx, MiniVm *vm, uint32_t index,
                                 MiniVmValue *results, uint32_t nresults);
 
 void minivm_set_host(MiniVm *vm, MiniVmHostFn dispatcher, void *ctx); /* dispatcher may be NULL */
+
+/* The loaded program's imports. minivm_import returns import `index`'s
+ * name (0-terminated, valid until the next minivm_load) and stores its
+ * signature, or returns NULL if there's no such import. arity and
+ * return_count may be NULL. */
+uint32_t minivm_import_count(const MiniVm *vm);
+const char *minivm_import(const MiniVm *vm, uint32_t index, uint32_t *arity, uint32_t *return_count);
 
 /*
  * Arrays, for host functions, for the host while the VM is suspended, for

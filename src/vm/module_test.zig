@@ -18,10 +18,10 @@ const ret: Instruction = .{ .simple = .{ .op = .ret } };
 /// return add(2, 40) through the host. Uses every section, and the extra
 /// constants cover every scalar kind.
 const sample: Program = .{
-    .code = &.{ k0, k1, .{ .unsig = .{ .op = .call_host, .imm = 0 } }, ret },
+    .code = &.{ k0, k1, .{ .unsig = .{ .op = .call_import, .imm = 0 } }, ret },
     .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
     .constants = &.{ .{ .integer = 2 }, .{ .integer = 40 }, .{ .float = 0.5 }, .{ .boolean = true }, Value.nilValue() },
-    .imports = &.{.{ .arity = 2, .return_count = 1 }},
+    .imports = &.{.{ .name = "host.f", .arity = 2, .return_count = 1 }},
 };
 
 fn hostAdd(_: ?*anyopaque, _: *Vm, args: []const Value, results: []Value) anyerror!internals.HostResult {
@@ -42,7 +42,13 @@ test "module round-trips a program, and the parsed program runs" {
     try t.expectEqual(sample.code.len, p.code.len);
     for (sample.code, p.code) |want, got| try t.expectEqual(want.raw, got.raw);
     try t.expectEqualSlices(internals.FnProto, sample.functions, p.functions);
-    try t.expectEqualSlices(internals.HostImport, sample.imports, p.imports);
+    try t.expectEqual(sample.imports.len, p.imports.len);
+    for (sample.imports, p.imports) |want, got| {
+        try t.expectEqualStrings(want.name, got.name);
+        try t.expectEqual(want.arity, got.arity);
+        try t.expectEqual(want.return_count, got.return_count);
+    }
+    try t.expectEqual(0, p.imports[0].name.ptr[p.imports[0].name.len]); // 0-terminated for C
     for (sample.constants, p.constants) |want, got| try t.expect(want.equal(got) or (want == .nil and got == .nil));
 
     var stack: [8]Value = undefined;
@@ -82,16 +88,20 @@ test "module rejects malformed bytes" {
     const good = try module.encode(t.allocator, sample);
     defer t.allocator.free(good);
 
-    // Offsets in `sample`'s encoding: header 24, imports 2, functions 12,
-    // so constants start at 38 and the function's reserved u16 sits at 36.
+    // Offsets in `sample`'s encoding: header 24, the import 3 + 6 ("host.f"),
+    // the function 12, so the function's reserved u16 sits at 43 and the
+    // constants start at 45. The import's name length is at 26.
     const TestCase = struct { name: []const u8, at: usize, byte: u8, expected: ModuleError };
     const cases = [_]TestCase{
         .{ .name = "bad magic", .at = 0, .byte = 'X', .expected = ModuleError.BadMagic },
         .{ .name = "newer version", .at = 4, .byte = 2, .expected = ModuleError.UnsupportedVersion },
         .{ .name = "header reserved", .at = 6, .byte = 1, .expected = ModuleError.ReservedNotZero },
-        .{ .name = "function reserved", .at = 36, .byte = 1, .expected = ModuleError.ReservedNotZero },
-        .{ .name = "constant tag no Value has", .at = 38, .byte = 99, .expected = ModuleError.InvalidConstant },
-        .{ .name = "constant reserved byte", .at = 39, .byte = 1, .expected = ModuleError.InvalidConstant },
+        .{ .name = "function reserved", .at = 43, .byte = 1, .expected = ModuleError.ReservedNotZero },
+        .{ .name = "constant tag no Value has", .at = 45, .byte = 99, .expected = ModuleError.InvalidConstant },
+        .{ .name = "constant reserved byte", .at = 46, .byte = 1, .expected = ModuleError.InvalidConstant },
+        .{ .name = "name longer than the module", .at = 26, .byte = 255, .expected = ModuleError.Truncated },
+        .{ .name = "name eats into the function", .at = 26, .byte = 7, .expected = ModuleError.Truncated },
+        .{ .name = "name leaves a byte over", .at = 26, .byte = 5, .expected = ModuleError.TrailingBytes },
         .{ .name = "more code than bytes", .at = 20, .byte = 5, .expected = ModuleError.Truncated },
         .{ .name = "less code than bytes", .at = 20, .byte = 3, .expected = ModuleError.TrailingBytes },
     };

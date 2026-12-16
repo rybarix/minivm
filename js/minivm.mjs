@@ -5,7 +5,7 @@
 //   const minivm = await loadMiniVm()
 //   const vm = minivm.createVm({ memory: 1 << 20, fuel: 1_000_000 })
 //   vm.load(moduleBytes)
-//   vm.setHost([async (url) => (await fetch(url)).status])
+//   vm.setHost({ "app.fetch": async (url) => (await fetch(url)).status })
 //   const [result] = await vm.run()
 //
 // A host function that returns a Promise suspends the guest. `run` awaits
@@ -42,7 +42,7 @@ export const opcodes = {
   ret: 0x0d, push_const: 0x0e, load_local: 0x0f, store_local: 0x10, eq: 0x11,
   ne: 0x12, lt: 0x13, le: 0x14, gt: 0x15, ge: 0x16, array_new: 0x17,
   array_len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
-  array_pop: 0x1c, dup: 0x1d, drop: 0x1e, call_host: 0x20,
+  array_pop: 0x1c, dup: 0x1d, drop: 0x1e, call_import: 0x20,
 };
 
 /** Fuel as a u64 BigInt. Infinity means no limit. */
@@ -82,11 +82,16 @@ export class MiniVmError extends Error {
 
 /** Writes a module in minivm's binary format (src/vm/module.zig).
  * functions: { entryIp, arity, returnCount, locals, maxOperands }
- * imports:   { arity, returnCount }
+ * imports:   { name, arity, returnCount }, name like "app.fetch"
  * constants: null, booleans, integers, floats
  * code:      numbers from `ins` */
 export function encodeModule({ code = [], functions = [], constants = [], imports = [] }) {
-  const len = 24 + imports.length * 2 + functions.length * 12 + constants.length * SLOT + code.length * 4;
+  const names = imports.map((i) => new TextEncoder().encode(i.name));
+  for (const n of names) {
+    if (n.length > 255) throw new RangeError("import names are at most 255 bytes");
+  }
+  const namesLen = names.reduce((sum, n) => sum + n.length, 0);
+  const len = 24 + imports.length * 3 + namesLen + functions.length * 12 + constants.length * SLOT + code.length * 4;
   const bytes = new Uint8Array(len);
   const dv = new DataView(bytes.buffer);
   let at = 0;
@@ -102,7 +107,11 @@ export function encodeModule({ code = [], functions = [], constants = [], import
   u32(functions.length);
   u32(constants.length);
   u32(code.length);
-  for (const i of imports) { u8(i.arity); u8(i.returnCount); }
+  imports.forEach((i, k) => {
+    u8(i.arity); u8(i.returnCount); u8(names[k].length);
+    bytes.set(names[k], at);
+    at += names[k].length;
+  });
   for (const f of functions) {
     u32(f.entryIp); u8(f.arity); u8(f.returnCount); u16(f.locals ?? f.arity); u16(f.maxOperands); u16(0);
   }
@@ -169,14 +178,17 @@ class Runtime {
   }
 
   errorName(code) {
-    const ptr = u32(this.x.minivm_error_name(code));
+    return this.cString(u32(this.x.minivm_error_name(code)));
+  }
+
+  cString(ptr) {
     const u8 = this.u8();
     let end = ptr;
     while (u8[end] !== 0) end++;
     return new TextDecoder().decode(u8.subarray(ptr, end));
   }
 
-  createVm({ memory = 1 << 20, stackSize = 0, frameCount = 0, gcWorklistSize = 0, fuel, gcStress = false, host = [] } = {}) {
+  createVm({ memory = 1 << 20, stackSize = 0, frameCount = 0, gcWorklistSize = 0, fuel, gcStress = false, host = {} } = {}) {
     checkU32(memory, "memory");
     checkU32(stackSize, "stackSize");
     checkU32(frameCount, "frameCount");
@@ -221,7 +233,8 @@ class MiniVm {
     this.scratch = scratch; // MAX_VALUES slots for arguments and results
     this.tmp = scratch + MAX_VALUES * SLOT; // 2 slots for API calls
     this.scratchLen = scratchLen;
-    this.host = [];
+    this.hostByName = {}; // what setHost got
+    this.host = []; // the same functions, by import index
     this.pending = null; // { promise, nresults } while suspended
     this.hostError = undefined; // what the last failed host function threw
     this.active = false; // a run is in progress (running or suspended)
@@ -251,16 +264,52 @@ class MiniVm {
     } finally {
       this.x.minivm_free(p, len);
     }
+    this.bind();
     if (code !== 0) throw new MiniVmError(this.rt.errorName(code));
   }
 
-  /** The host functions, by import index. Each gets the guest's arguments
-   * and returns its result (one value), its results (an array, when the
-   * import returns 0 or 2+ values), or a Promise of them. Throwing, or a
-   * rejected Promise, ends the run with a HostError trap. For failures the
-   * guest should handle, return a value instead, e.g. [ok, value]. */
+  /** The host functions, by import name: { "app.fetch": fn, ... }. Each
+   * gets the guest's arguments and returns its result (one value), its
+   * results (an array, when the import returns 0 or 2+ values), or a
+   * Promise of them. Throwing, or a rejected Promise, ends the run with a
+   * HostError trap. For failures the guest should handle, return a value
+   * instead, e.g. [ok, value]. Names starting with "std." belong to the VM.
+   * Functions the loaded module doesn't import are ignored. */
   setHost(functions) {
-    this.host = functions;
+    for (const [name, fn] of Object.entries(functions)) {
+      if (name.startsWith("std.")) throw new TypeError(`${name}: the std namespace belongs to the VM`);
+      if (typeof fn !== "function") throw new TypeError(`${name} isn't a function`);
+    }
+    this.hostByName = functions;
+    this.bind();
+  }
+
+  /** The loaded module's imports: [{ name, arity, returnCount }]. */
+  get imports() {
+    this.alive();
+    const out = [];
+    const sig = this.tmp; // two u32s
+    for (let i = 0; i < u32(this.x.minivm_import_count(this.ptr)); i++) {
+      const name = this.rt.cString(u32(this.x.minivm_import(this.ptr, i, sig, sig + 4)));
+      const dv = this.rt.dv();
+      out.push({ name, arity: dv.getUint32(sig, true), returnCount: dv.getUint32(sig + 4, true) });
+    }
+    return out;
+  }
+
+  /** For host functions: takes `amount` fuel for work done on the guest's
+   * behalf. False if there wasn't that much: the fuel is then 0, the run
+   * traps with OutOfFuel before its next instruction, and the host may stop
+   * its work early. */
+  chargeFuel(amount) {
+    this.alive();
+    return this.x.minivm_charge_fuel(this.ptr, checkFuel(amount)) === 0;
+  }
+
+  /** Lines up the host functions with the loaded module's imports. */
+  bind() {
+    this.imported = this.imports;
+    this.host = this.imported.map(({ name }) => Object.hasOwn(this.hostByName, name) ? this.hostByName[name] : undefined);
   }
 
   get state() { return this.ptr === 0 ? "disposed" : STATES[this.x.minivm_state(this.ptr)]; }
@@ -298,6 +347,8 @@ class MiniVm {
    * MiniVmTrap if the guest traps. */
   async run(entry = 0, args = []) {
     this.idle();
+    const missing = this.imported.filter((_, i) => this.host[i] === undefined).map((i) => i.name);
+    if (missing.length > 0) throw new MiniVmError("ImportMismatch", `no host function for ${missing.join(", ")}`);
     if (this.state === "finished" || this.state === "trapped") this.reset();
     if (args.length > MAX_VALUES) throw new MiniVmError("ArityMismatch");
     this.hostError = undefined;
@@ -366,8 +417,7 @@ class MiniVm {
 
   _hostCall(index, argsPtr, nargs, resultsPtr, nresults) {
     try {
-      const fn = this.host[index];
-      if (typeof fn !== "function") throw new MiniVmError("ImportMismatch", `no host function for import ${index}`);
+      const fn = this.host[index]; // run checked that there is one
       const args = [];
       for (let i = 0; i < nargs; i++) args.push(this.readValue(argsPtr + i * SLOT, new Map()));
       const out = fn(...args);

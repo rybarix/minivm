@@ -1257,7 +1257,7 @@ const HostFn = internals.HostFn;
 const HostResult = internals.HostResult;
 
 fn callHost(index: u24) Instruction {
-    return .{ .unsig = .{ .op = .call_host, .imm = index } };
+    return .{ .unsig = .{ .op = .call_import, .imm = index } };
 }
 
 /// (a, b) -> a + b
@@ -1310,7 +1310,7 @@ test "host call returns its results to the guest" {
             .code = &.{ k0, k1, callHost(0), k3, add_op, ret }, // add(2, 3) + 1
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
             .constants = &int_constants,
-            .imports = &.{.{ .arity = 2, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 2, .return_count = 1 }},
         }),
     };
 
@@ -1329,7 +1329,7 @@ test "host function keeps state through its context" {
         .program = try loadProgram(.{
             .code = &.{ callHost(0), drop, callHost(0), drop, callHost(0), ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
-            .imports = &.{.{ .arity = 0, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 0, .return_count = 1 }},
         }),
     };
 
@@ -1355,7 +1355,7 @@ test "host calls pass arrays both ways" {
                 .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
                 .constants = &.{ .{ .integer = 7 }, .{ .integer = 0 } },
-                .imports = &.{.{ .arity = 1, .return_count = 1 }},
+                .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
             }),
         };
 
@@ -1372,11 +1372,11 @@ test "host call traps" {
         .{ .arity = 2, .return_count = 1, .func = hostAdd },
         .{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter },
     };
-    const imports = [_]internals.HostImport{
-        .{ .arity = 0, .return_count = 1 },
-        .{ .arity = 0, .return_count = 1 },
-        .{ .arity = 2, .return_count = 1 },
-        .{ .arity = 0, .return_count = 1 },
+    const imports = [_]internals.Import{
+        .{ .name = "host.f", .arity = 0, .return_count = 1 },
+        .{ .name = "host.f", .arity = 0, .return_count = 1 },
+        .{ .name = "host.f", .arity = 2, .return_count = 1 },
+        .{ .name = "host.f", .arity = 0, .return_count = 1 },
     };
     const TestCase = struct {
         name: []const u8,
@@ -1433,7 +1433,7 @@ test "run rejects imports the host doesn't match" {
             .program = try loadProgram(.{
                 .code = &.{ret},
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 }},
-                .imports = &.{.{ .arity = 2, .return_count = 1 }},
+                .imports = &.{.{ .name = "host.f", .arity = 2, .return_count = 1 }},
             }),
         };
         t.expectError(RunError.ImportMismatch, vm.run(0, &.{})) catch |e| return failed(case.name, e);
@@ -1444,8 +1444,92 @@ test "run rejects imports the host doesn't match" {
 
     // An import may not return more than the VM's result buffer holds.
     try t.expectError(LoadError.InvalidImport, loadProgram(.{
-        .imports = &.{.{ .arity = 0, .return_count = internals.max_host_results + 1 }},
+        .imports = &.{.{ .name = "host.f", .arity = 0, .return_count = internals.max_host_results + 1 }},
     }));
+}
+
+test "vm import names are checked at load" {
+    const long: []const u8 = comptime blk: {
+        var name: [internals.max_import_name]u8 = @splat('b');
+        name[1] = '.';
+        const final = name;
+        break :blk &final;
+    };
+    const good = [_][]const u8{ "app.fetch", "a.b.c", "My_App.v2", "stdx.f", "std_lib.f", long };
+    for (good) |name| {
+        const p = loadProgram(.{ .imports = &.{.{ .name = name, .arity = 0, .return_count = 0 }} }) catch |e| {
+            std.debug.print("name: {s}\n", .{name});
+            return e;
+        };
+        try t.expectEqual(0, p.findImport(name));
+    }
+
+    const bad = [_][]const u8{ "", "fetch", ".a", "a.", "a..b", "a.b-c", "a.b c", "a.\u{e9}", "a.b\x00", long ++ "b", "a.b\n" };
+    for (bad) |name| {
+        t.expectError(LoadError.InvalidImport, loadProgram(.{
+            .imports = &.{.{ .name = name, .arity = 0, .return_count = 0 }},
+        })) catch |e| {
+            std.debug.print("name: {s}\n", .{name});
+            return e;
+        };
+    }
+
+    // `std.` is the VM's, and it has no builtins yet.
+    try t.expectError(LoadError.UnknownBuiltin, loadProgram(.{
+        .imports = &.{.{ .name = "std.string.len", .arity = 1, .return_count = 1 }},
+    }));
+}
+
+test "vm finds imports by name, the first of duplicates" {
+    const p = try loadProgram(.{ .imports = &.{
+        .{ .name = "app.a", .arity = 0, .return_count = 0 },
+        .{ .name = "app.b", .arity = 0, .return_count = 0 },
+        .{ .name = "app.a", .arity = 1, .return_count = 0 },
+    } });
+    try t.expectEqual(0, p.findImport("app.a"));
+    try t.expectEqual(1, p.findImport("app.b"));
+    try t.expectEqual(null, p.findImport("app.c"));
+}
+
+fn hostExpensive(ctx: ?*anyopaque, vm: *Vm, _: []const Value, results: []Value) anyerror!internals.HostResult {
+    const cost: *const u64 = @ptrCast(@alignCast(ctx.?));
+    vm.chargeFuel(cost.*) catch {}; // out of fuel: the run traps next
+    results[0] = .{ .integer = 1 };
+    return .returned;
+}
+
+test "vm host functions charge fuel for their work" {
+    // return expensive() + expensive(), each charging `cost`
+    const program = try loadProgram(.{
+        .code = &.{ callHost(0), callHost(0), .{ .simple = .{ .op = .add } }, ret },
+        .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
+        .imports = &.{.{ .name = "host.expensive", .arity = 0, .return_count = 1 }},
+    });
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var cost: u64 = 10;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = program, .host_functions = &.{
+        .{ .arity = 0, .return_count = 1, .func = hostExpensive, .ctx = &cost },
+    } };
+
+    // 4 instructions plus 2 * 10.
+    vm.fuel = 24;
+    try vm.run(0, &.{});
+    try t.expectEqual(2, vm.results().?[0].integer);
+    try t.expectEqual(0, vm.fuel);
+
+    // Too little for the second charge: it empties the tank, and `add`
+    // never runs (21 = 1 + 10 + 1, then 9 left of 10).
+    vm.reset();
+    vm.fuel = 21;
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{}));
+    try t.expectEqual(2, vm.trapIp().?); // the instruction after the call
+    try t.expectEqual(0, vm.fuel);
+
+    // Charging more than there is takes it all and says so.
+    vm.fuel = 5;
+    try t.expectError(error.OutOfFuel, vm.chargeFuel(6));
+    try t.expectEqual(0, vm.fuel);
 }
 
 /// fn 0: return fetch(40) + 1, with fetch suspending. A container-level
@@ -1455,7 +1539,7 @@ const fetch_program: Program = .{
     .code = &.{ k2, callHost(0), k3, add_op, ret },
     .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
     .constants = &int_constants,
-    .imports = &.{.{ .arity = 1, .return_count = 1 }},
+    .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
 };
 
 test "host call suspends the run and resumeWith continues it" {
@@ -1520,7 +1604,7 @@ test "a run can suspend many times, like an async loop on the host" {
         .program = try loadProgram(.{
             .code = &.{ ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 1, .locals_count = 1, .max_operands = 2, .return_count = 1 }},
-            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
         }),
     };
 
@@ -1551,7 +1635,7 @@ test "array arguments stay alive while the run is suspended" {
             .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
             .constants = &.{ .{ .integer = 5 }, .{ .integer = 0 } },
-            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
         }),
     };
 
@@ -1608,7 +1692,7 @@ test "host builds an array for the guest and reads one from it" {
                 .code = &.{ k0, callHost(0), arrayNew(4), drop, callHost(1), ret },
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
                 .constants = &.{.{ .integer = 5 }},
-                .imports = &.{ .{ .arity = 1, .return_count = 1 }, .{ .arity = 1, .return_count = 1 } },
+                .imports = &.{ .{ .name = "host.f", .arity = 1, .return_count = 1 }, .{ .name = "host.f", .arity = 1, .return_count = 1 } },
             }),
         };
 
@@ -1637,7 +1721,7 @@ test "host builds the response while the run is suspended" {
             },
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 3, .return_count = 1 }},
             .constants = &.{ .{ .integer = 7 }, .{ .integer = 0 }, .{ .integer = 1 } },
-            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
         }),
     };
 
@@ -1671,7 +1755,7 @@ test "host allocations never collect: a full heap fails instead" {
             .code = &.{ arrayNew(8), drop, k0, callHost(0), ret }, // 160 bytes of garbage, then range(20)
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
             .constants = &.{.{ .integer = 20 }},
-            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+            .imports = &.{.{ .name = "host.f", .arity = 1, .return_count = 1 }},
         }),
     };
 

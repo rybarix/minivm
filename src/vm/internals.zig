@@ -38,7 +38,7 @@ const Opcode = enum(u8) {
     dup = 0x1d,
     drop = 0x1e,
     // concat = 0x1f,
-    call_host = 0x20,
+    call_import = 0x20,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -67,17 +67,55 @@ pub const Program = struct {
     /// Indexed by `push_const imm24`. Scalars only for now; `loadProgram`
     /// rejects anything else (an array ref means nothing before the program runs).
     constants: []const Value = &.{},
-    /// Host functions the program calls, indexed by `call_host imm24`. Only
-    /// signatures: the host supplies the functions (`Vm.host_functions`).
-    imports: []const HostImport = &.{},
+    /// Functions the program calls, indexed by `call_import imm24`. Only
+    /// names and signatures: the host supplies the functions
+    /// (`Vm.host_functions`), found by name with `LoadedProgram.findImport`.
+    imports: []const Import = &.{},
 };
 
-/// A host function's signature, as the program expects it.
-pub const HostImport = struct {
+/// A function the program calls, as the program expects it.
+pub const Import = struct {
+    /// Dot-separated segments of letters, digits and `_`, at least two
+    /// ("app.fetch"), at most `max_import_name` bytes. Names starting with
+    /// `std.` are the VM's own builtins, which the host can't provide.
+    /// Two imports may share a name.
+    name: []const u8,
     arity: u8,
     /// At most `max_host_results`.
     return_count: u8,
 };
+
+/// Longest import name, so the module format can store its length in a u8.
+pub const max_import_name = 255;
+
+/// The namespace reserved for the VM's builtins.
+pub const builtin_namespace = "std";
+
+/// A well-formed import name: see `Import.name`.
+fn validImportName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_import_name) return false;
+    var segments: usize = 1;
+    var segment_len: usize = 0;
+    for (name) |c| {
+        switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_' => segment_len += 1,
+            '.' => {
+                if (segment_len == 0) return false;
+                segments += 1;
+                segment_len = 0;
+            },
+            else => return false,
+        }
+    }
+    return segment_len > 0 and segments >= 2;
+}
+
+/// The name is in the builtin namespace.
+fn isBuiltinName(name: []const u8) bool {
+    return name.len > builtin_namespace.len and
+        @import("std").mem.startsWith(u8, name, builtin_namespace) and
+        name[builtin_namespace.len] == '.';
+}
 
 /// Most results a host function can return. Results go to a fixed buffer
 /// in the VM, so `loadProgram` rejects imports that return more.
@@ -122,8 +160,11 @@ pub const LoadError = error{
     InvalidFunction,
     /// A constant isn't a scalar.
     InvalidConstant,
-    /// An import returns more than `max_host_results` values.
+    /// An import's name is malformed, or it returns more than
+    /// `max_host_results` values.
     InvalidImport,
+    /// An import names a `std.` builtin this VM doesn't have.
+    UnknownBuiltin,
 };
 
 /// A Program that passed `loadProgram`. Create it only through
@@ -136,8 +177,18 @@ pub const LoadedProgram = struct {
     functions: []const FnProto = &.{},
     /// Scalars only.
     constants: []const Value = &.{},
-    /// Every entry has `return_count <= max_host_results`.
-    imports: []const HostImport = &.{},
+    /// Every entry has a valid name outside `std.`, and
+    /// `return_count <= max_host_results`.
+    imports: []const Import = &.{},
+
+    /// The index of the first import named `name`, for the host to bind its
+    /// functions by name.
+    pub fn findImport(p: *const LoadedProgram, name: []const u8) ?u32 {
+        for (p.imports, 0..) |import, i| {
+            if (@import("std").mem.eql(u8, import.name, name)) return @intCast(i);
+        }
+        return null;
+    }
 };
 
 /// Checks a Program once, before any VM runs it.
@@ -155,8 +206,13 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
     for (program.constants) |value| {
         if (!isScalar(value)) return LoadError.InvalidConstant;
     }
+    // An import index is a 24-bit operand.
+    if (program.imports.len > @import("std").math.maxInt(u24) + 1) return LoadError.InvalidImport;
     for (program.imports) |import| {
+        if (!validImportName(import.name)) return LoadError.InvalidImport;
         if (import.return_count > max_host_results) return LoadError.InvalidImport;
+        // No builtins yet: every `std.` name is unknown.
+        if (isBuiltinName(import.name)) return LoadError.UnknownBuiltin;
     }
 
     return .{
@@ -461,7 +517,7 @@ pub const VmTrapError = error{
     IndexOutOfBounds,
     /// The run used up its fuel (`Vm.fuel`).
     OutOfFuel,
-    /// `call_host` with an index outside the program's imports.
+    /// `call_import` with an index outside the program's imports.
     IllegalImport,
     /// A host function returned an error, or the host ended a suspended
     /// call with `abortHostCall`.
@@ -510,7 +566,7 @@ pub const State = enum {
 /// A host call that returned `.suspended`. Its arguments are still the
 /// top `arity` operands of the current frame.
 const PendingHostCall = struct {
-    /// The `call_host` instruction, for trapIp.
+    /// The `call_import` instruction, for trapIp.
     ip: u32 = 0,
     arity: u8 = 0,
     return_count: u8 = 0,
@@ -715,7 +771,7 @@ pub const Vm = struct {
     }
 
     /// Ends the run of a SUSPENDED VM: the guest traps with HostError at
-    /// the `call_host`. For when the guest can't or shouldn't continue
+    /// the `call_import`. For when the guest can't or shouldn't continue
     /// (shutdown, a time limit). A failure the guest should handle is a
     /// value: pass it with `resumeWith`.
     pub fn abortHostCall(vm: *Vm) RunError!void {
@@ -763,6 +819,19 @@ pub const Vm = struct {
 
     pub fn arrayPop(vm: *Vm, ref: Ref) array.ArrayError!Value {
         return array.pop(&vm.heap, ref);
+    }
+
+    /// Takes `amount` fuel for work a host function does on the guest's
+    /// behalf, so expensive calls count against the guest's budget like
+    /// instructions do. If there isn't that much, the fuel drops to 0 and
+    /// the run traps with OutOfFuel before its next instruction (after the
+    /// resume, if the call suspends). The host can stop its work early then.
+    pub fn chargeFuel(vm: *Vm, amount: u64) error{OutOfFuel}!void {
+        if (amount > vm.fuel) {
+            vm.fuel = 0;
+            return error.OutOfFuel;
+        }
+        vm.fuel -= amount;
     }
 
     /// Every import has a host function at its index with the same signature.
@@ -953,11 +1022,11 @@ pub const Vm = struct {
         try vm.collect();
     }
 
-    /// Calls host function `index`. Its arguments are the top `arity`
+    /// Calls import `index`, for now always a host function. Its arguments are the top `arity`
     /// operands. They stay there while the host runs (and while the VM is
     /// suspended), so array arguments stay GC roots. When the call completes
     /// they're replaced by the results.
-    fn handleCallHost(vm: *Vm, index: u24) VmTrapError!void {
+    fn handleCallImport(vm: *Vm, index: u24) VmTrapError!void {
         // run() checked the import against the host function's signature.
         if (index >= vm.program.imports.len or index >= vm.host_functions.len)
             return VmTrapError.IllegalImport;
@@ -1166,7 +1235,7 @@ pub const Vm = struct {
             .array_pop => return try vm.handleArrayPop(),
             .dup => return try vm.handleDup(),
             .drop => return try vm.handleDrop(),
-            .call_host => return try vm.handleCallHost(instr.unsig.imm),
+            .call_import => return try vm.handleCallImport(instr.unsig.imm),
             _ => return VmTrapError.IllegalInstruction,
         }
     }
