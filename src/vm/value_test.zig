@@ -33,7 +33,7 @@ test "slot of zeroed memory is nil" {
 
 test "slot rejects bytes no encoded value can have" {
     const cases = [_]Slot{
-        .{ .tag = @enumFromInt(99), .as = .{ .raw = 0 } }, // unknown tag
+        .{ .tag = @fromBackingInt(@intCast(99)), .as = .{ .raw = 0 } }, // unknown tag
         .{ .tag = .boolean, .as = .{ .raw = 2 } }, // a bool that isn't 0 or 1
         .{ .tag = .array, .as = .{ .raw = @as(u64, std.math.maxInt(u32)) + 1 } }, // ref beyond u32
         .{ .tag = .nil, .as = .{ .raw = 1 } }, // a nil carrying a payload

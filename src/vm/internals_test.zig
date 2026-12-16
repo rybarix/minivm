@@ -1237,3 +1237,449 @@ test "gc in stress mode collects before every allocating instruction" {
     try t.expectEqual(2, vm.results().?[0].integer);
     try t.expectEqual(3, vm.gc_runs);
 }
+
+// --- host calls ---
+
+const HostFn = internals.HostFn;
+const HostResult = internals.HostResult;
+
+fn callHost(index: u24) Instruction {
+    return .{ .unsig = .{ .op = .call_host, .imm = index } };
+}
+
+/// (a, b) -> a + b
+fn hostAdd(_: ?*anyopaque, _: *Vm, args: []const Value, results: []Value) anyerror!HostResult {
+    results[0] = .{ .integer = args[0].integer + args[1].integer };
+    return .returned;
+}
+
+/// () -> how many times it was called. `ctx` is a *i64 counter.
+fn hostCount(ctx: ?*anyopaque, _: *Vm, _: []const Value, results: []Value) anyerror!HostResult {
+    const counter: *i64 = @ptrCast(@alignCast(ctx.?));
+    counter.* += 1;
+    results[0] = .{ .integer = counter.* };
+    return .returned;
+}
+
+/// (x) -> x, handed straight back.
+fn hostIdentity(_: ?*anyopaque, _: *Vm, args: []const Value, results: []Value) anyerror!HostResult {
+    results[0] = args[0];
+    return .returned;
+}
+
+/// () -> a ref the host made up.
+fn hostForgedRef(_: ?*anyopaque, _: *Vm, _: []const Value, results: []Value) anyerror!HostResult {
+    results[0] = .{ .array = heap_mod.Ref.toRef(12) };
+    return .returned;
+}
+
+fn hostFail(_: ?*anyopaque, _: *Vm, _: []const Value, _: []Value) anyerror!HostResult {
+    return error.ConnectionRefused;
+}
+
+/// (x) -> answers later, like a fetch. `ctx` is a *Value that receives x.
+fn hostFetch(ctx: ?*anyopaque, _: *Vm, args: []const Value, _: []Value) anyerror!HostResult {
+    const request: *Value = @ptrCast(@alignCast(ctx.?));
+    request.* = args[0];
+    return .suspended;
+}
+
+const int_constants = [_]Value{ .{ .integer = 2 }, .{ .integer = 3 }, .{ .integer = 40 }, .{ .integer = 1 } };
+
+test "host call returns its results to the guest" {
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .host_functions = &.{.{ .arity = 2, .return_count = 1, .func = hostAdd }},
+        .program = try loadProgram(.{
+            .code = &.{ k0, k1, callHost(0), k3, add_op, ret }, // add(2, 3) + 1
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
+            .constants = &int_constants,
+            .imports = &.{.{ .arity = 2, .return_count = 1 }},
+        }),
+    };
+
+    try vm.run(0, &.{});
+    try t.expectEqual(6, vm.results().?[0].integer);
+}
+
+test "host function keeps state through its context" {
+    var counter: i64 = 0;
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .host_functions = &.{.{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter }},
+        .program = try loadProgram(.{
+            .code = &.{ callHost(0), drop, callHost(0), drop, callHost(0), ret },
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
+            .imports = &.{.{ .arity = 0, .return_count = 1 }},
+        }),
+    };
+
+    try vm.run(0, &.{});
+    try t.expectEqual(3, vm.results().?[0].integer);
+    try t.expectEqual(3, counter);
+}
+
+test "host calls pass arrays both ways" {
+    // a = [7], b = identity(a), return b[0]. In stress mode too: `a` lives
+    // only on the operand stack across the host call.
+    for ([_]bool{ false, true }) |gc_stress| {
+        var stack: [8]Value = undefined;
+        var frames: [1]Frame = undefined;
+        var memory: [256]u8 align(heap_mod.alignment) = undefined;
+        var vm = Vm{
+            .stack = &stack,
+            .frames = &frames,
+            .heap = Heap.init(&memory),
+            .gc_stress = gc_stress,
+            .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostIdentity }},
+            .program = try loadProgram(.{
+                .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
+                .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
+                .constants = &.{ .{ .integer = 7 }, .{ .integer = 0 } },
+                .imports = &.{.{ .arity = 1, .return_count = 1 }},
+            }),
+        };
+
+        try vm.run(0, &.{});
+        try t.expectEqual(7, vm.results().?[0].integer);
+    }
+}
+
+test "host call traps" {
+    var counter: i64 = 0;
+    const host_functions = [_]HostFn{
+        .{ .arity = 0, .return_count = 1, .func = hostFail },
+        .{ .arity = 0, .return_count = 1, .func = hostForgedRef },
+        .{ .arity = 2, .return_count = 1, .func = hostAdd },
+        .{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter },
+    };
+    const imports = [_]internals.HostImport{
+        .{ .arity = 0, .return_count = 1 },
+        .{ .arity = 0, .return_count = 1 },
+        .{ .arity = 2, .return_count = 1 },
+        .{ .arity = 0, .return_count = 1 },
+    };
+    const TestCase = struct {
+        name: []const u8,
+        code: []const Instruction,
+        max_operands: u16 = 2,
+        expected: VmTrapError,
+        trap_ip: u32,
+    };
+    const cases = [_]TestCase{
+        .{ .name = "host function fails", .code = &.{ nop, callHost(0) }, .expected = VmTrapError.HostError, .trap_ip = 1 },
+        .{ .name = "host returns a made-up ref", .code = &.{callHost(1)}, .expected = VmTrapError.IllegalRef, .trap_ip = 0 },
+        .{ .name = "index outside the imports", .code = &.{callHost(4)}, .expected = VmTrapError.IllegalImport, .trap_ip = 0 },
+        .{ .name = "too few arguments", .code = &.{ k0, callHost(2) }, .expected = VmTrapError.StackUnderflow, .trap_ip = 1 },
+        // The counter must not be called: there's no room for its result.
+        .{ .name = "no room for the results", .code = &.{callHost(3)}, .max_operands = 0, .expected = VmTrapError.StackOverflow, .trap_ip = 0 },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [1]Frame = undefined;
+        var vm = Vm{
+            .stack = &stack,
+            .frames = &frames,
+            .host_functions = &host_functions,
+            .program = try loadProgram(.{
+                .code = case.code,
+                .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = case.max_operands, .return_count = 0 }},
+                .constants = &int_constants,
+                .imports = &imports,
+            }),
+        };
+        t.expectError(case.expected, vm.run(0, &.{})) catch |e| return failed(case.name, e);
+        t.expectEqual(case.trap_ip, vm.trapIp().?) catch |e| return failed(case.name, e);
+    }
+    try t.expectEqual(0, counter);
+}
+
+test "run rejects imports the host doesn't match" {
+    const add_fn: HostFn = .{ .arity = 2, .return_count = 1, .func = hostAdd };
+    const TestCase = struct { name: []const u8, host_functions: []const HostFn };
+    const cases = [_]TestCase{
+        .{ .name = "missing", .host_functions = &.{} },
+        .{ .name = "arity differs", .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostAdd }} },
+        .{ .name = "return count differs", .host_functions = &.{.{ .arity = 2, .return_count = 2, .func = hostAdd }} },
+    };
+
+    for (cases) |case| {
+        var stack: [8]Value = undefined;
+        var frames: [1]Frame = undefined;
+        var vm = Vm{
+            .stack = &stack,
+            .frames = &frames,
+            .host_functions = case.host_functions,
+            .program = try loadProgram(.{
+                .code = &.{ret},
+                .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 }},
+                .imports = &.{.{ .arity = 2, .return_count = 1 }},
+            }),
+        };
+        t.expectError(RunError.ImportMismatch, vm.run(0, &.{})) catch |e| return failed(case.name, e);
+        t.expectEqual(.ready, vm.state) catch |e| return failed(case.name, e); // nothing ran
+        vm.host_functions = &.{add_fn}; // fixed: now it runs
+        vm.run(0, &.{}) catch |e| return failed(case.name, e);
+    }
+
+    // An import may not return more than the VM's result buffer holds.
+    try t.expectError(LoadError.InvalidImport, loadProgram(.{
+        .imports = &.{.{ .arity = 0, .return_count = internals.max_host_results + 1 }},
+    }));
+}
+
+/// fn 0: return fetch(40) + 1, with fetch suspending. A container-level
+/// constant, so it lives in static memory: LoadedProgram only borrows the
+/// slices, and an array built inside a helper function would die with it.
+const fetch_program: Program = .{
+    .code = &.{ k2, callHost(0), k3, add_op, ret },
+    .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
+    .constants = &int_constants,
+    .imports = &.{.{ .arity = 1, .return_count = 1 }},
+};
+
+test "host call suspends the run and resumeWith continues it" {
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(fetch_program),
+    };
+
+    try vm.run(0, &.{}); // returns normally, but the run isn't over
+    try t.expectEqual(.suspended, vm.state);
+    try t.expectEqual(40, request.integer); // the host saw the argument
+    try t.expect(vm.results() == null);
+    try t.expect(vm.trapIp() == null);
+    try t.expectError(RunError.NotReady, vm.run(0, &.{})); // no second run meanwhile
+
+    // ... the fetch completes ...
+    try vm.resumeWith(&.{.{ .integer = 100 }});
+    try t.expectEqual(.finished, vm.state);
+    try t.expectEqual(101, vm.results().?[0].integer);
+}
+
+test "resumeWith rejects bad results and leaves the VM suspended" {
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(fetch_program),
+    };
+
+    try t.expectError(RunError.NotSuspended, vm.resumeWith(&.{}));
+    try t.expectError(RunError.NotSuspended, vm.abortHostCall());
+
+    try vm.run(0, &.{});
+    try t.expectError(RunError.ReturnCountMismatch, vm.resumeWith(&.{}));
+    try t.expectError(RunError.IllegalRef, vm.resumeWith(&.{.{ .array = heap_mod.Ref.toRef(12) }}));
+    try t.expectEqual(.suspended, vm.state); // still waiting
+
+    // The host ends the run (say, it's shutting down): the guest traps at the call.
+    try t.expectError(VmTrapError.HostError, vm.abortHostCall());
+    try t.expectEqual(.trapped, vm.state);
+    try t.expectEqual(1, vm.trapIp().?);
+    try t.expectError(RunError.NotSuspended, vm.resumeWith(&.{.{ .integer = 1 }}));
+}
+
+test "a run can suspend many times, like an async loop on the host" {
+    // sum = 0, then 3 times: sum += fetch(sum), then return sum
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(.{
+            .code = &.{ ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, ret },
+            .functions = &.{.{ .entry_ip = 0, .arity = 1, .locals_count = 1, .max_operands = 2, .return_count = 1 }},
+            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+        }),
+    };
+
+    // The host loop: while suspended, answer the request with request + 1.
+    try vm.run(0, &.{.{ .integer = 0 }});
+    var answered: u32 = 0;
+    while (vm.state == .suspended) : (answered += 1) {
+        try vm.resumeWith(&.{.{ .integer = request.integer + 1 }});
+    }
+    try t.expectEqual(3, answered);
+    // sum: 0 -> 0+1 = 1 -> 1+2 = 3 -> 3+4 = 7
+    try t.expectEqual(7, vm.results().?[0].integer);
+}
+
+test "array arguments stay alive while the run is suspended" {
+    // a = [5], r = fetch(a) (suspends), allocate (GC in stress mode), return r[0]
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .heap = Heap.init(&memory),
+        .gc_stress = true,
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(.{
+            .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
+            .constants = &.{ .{ .integer = 5 }, .{ .integer = 0 } },
+            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+        }),
+    };
+
+    try vm.run(0, &.{});
+    try t.expectEqual(.suspended, vm.state);
+    // Answer with the very array the guest sent: it's still a valid object.
+    try vm.resumeWith(&.{request});
+    try t.expectEqual(5, vm.results().?[0].integer);
+}
+
+// --- host API: reading and building arrays ---
+
+/// (n) -> [0, 1, ..., n-1], built by the host.
+fn hostRange(_: ?*anyopaque, vm: *Vm, args: []const Value, results: []Value) anyerror!HostResult {
+    const n = args[0].integer;
+    const a = try vm.arrayNew(0);
+    var i: i64 = 0;
+    while (i < n) : (i += 1) {
+        try vm.arrayPush(a, .{ .integer = i });
+    }
+    results[0] = .{ .array = a };
+    return .returned;
+}
+
+/// (array of integers) -> their sum, read by the host.
+fn hostSum(_: ?*anyopaque, vm: *Vm, args: []const Value, results: []Value) anyerror!HostResult {
+    const a = args[0].array;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while (i < try vm.arrayLen(a)) : (i += 1) {
+        sum += (try vm.arrayGet(a, i)).integer;
+    }
+    results[0] = .{ .integer = sum };
+    return .returned;
+}
+
+test "host builds an array for the guest and reads one from it" {
+    // return sum(range(5)), i.e. 0+1+2+3+4. Both directions through the API.
+    for ([_]bool{ false, true }) |gc_stress| {
+        var stack: [8]Value = undefined;
+        var frames: [1]Frame = undefined;
+        var memory: [512]u8 align(heap_mod.alignment) = undefined;
+        var vm = Vm{
+            .stack = &stack,
+            .frames = &frames,
+            .heap = Heap.init(&memory),
+            .gc_stress = gc_stress,
+            .host_functions = &.{
+                .{ .arity = 1, .return_count = 1, .func = hostRange },
+                .{ .arity = 1, .return_count = 1, .func = hostSum },
+            },
+            .program = try loadProgram(.{
+                // range(5), a garbage allocation (a GC in stress mode), sum
+                .code = &.{ k0, callHost(0), arrayNew(4), drop, callHost(1), ret },
+                .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
+                .constants = &.{.{ .integer = 5 }},
+                .imports = &.{ .{ .arity = 1, .return_count = 1 }, .{ .arity = 1, .return_count = 1 } },
+            }),
+        };
+
+        try vm.run(0, &.{});
+        try t.expectEqual(10, vm.results().?[0].integer);
+    }
+}
+
+test "host builds the response while the run is suspended" {
+    // r = fetch(req), return r[0] + r[1], with req = [7] and the host
+    // answering [req[0], 100] after doing its own allocations.
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [512]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .heap = Heap.init(&memory),
+        .gc_stress = true,
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(.{
+            .code = &.{
+                arrayNew(1), dup, k0, array_push, callHost(0), // r = fetch([7])
+                st0, ld0, k1, array_get, ld0, k2, array_get, add_op, ret, // r[0] + r[1]
+            },
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 3, .return_count = 1 }},
+            .constants = &.{ .{ .integer = 7 }, .{ .integer = 0 }, .{ .integer = 1 } },
+            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+        }),
+    };
+
+    try vm.run(0, &.{});
+    try t.expectEqual(.suspended, vm.state);
+    const runs = vm.gc_runs;
+
+    // The host, outside any host function: build the response.
+    const response = try vm.arrayNew(0);
+    _ = try vm.arrayNew(8); // garbage of its own
+    try vm.arrayPush(response, try vm.arrayGet(request.array, 0)); // the request handle is still good
+    try vm.arrayPush(response, .{ .integer = 100 });
+    try t.expectEqual(runs, vm.gc_runs); // no GC while suspended
+
+    try vm.resumeWith(&.{.{ .array = response }});
+    try t.expectEqual(107, vm.results().?[0].integer);
+}
+
+test "host allocations never collect: a full heap fails instead" {
+    // The guest fills the heap with garbage, then the host asks for more
+    // than is free. No GC runs for it, so the host gets HeapExhausted.
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .heap = Heap.init(&memory),
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostRange }},
+        .program = try loadProgram(.{
+            .code = &.{ arrayNew(8), drop, k0, callHost(0), ret }, // 160 bytes of garbage, then range(20)
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
+            .constants = &.{.{ .integer = 20 }},
+            .imports = &.{.{ .arity = 1, .return_count = 1 }},
+        }),
+    };
+
+    // hostRange's HeapExhausted becomes the guest's HostError.
+    try t.expectError(VmTrapError.HostError, vm.run(0, &.{}));
+    try t.expectEqual(0, vm.gc_runs);
+}
+
+test "host API rejects refs and values no real array has" {
+    var stack: [4]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory) };
+
+    const a = try vm.arrayNew(2);
+    const forged: Value = .{ .array = heap_mod.Ref.toRef(12) };
+    try t.expectError(error.IllegalRef, vm.arrayLen(forged.array));
+    try t.expectError(error.IllegalRef, vm.arrayPush(a, forged)); // can't plant a bad ref in the heap
+    try vm.arrayPush(a, .{ .integer = 1 });
+    try t.expectError(error.IllegalRef, vm.arraySet(a, 0, forged));
+    try t.expectError(error.IndexOutOfBounds, vm.arrayGet(a, 5));
+    try t.expectEqual(1, try vm.arrayLen(a)); // the failed calls changed nothing
+    try t.expectEqual(1, (try vm.arrayPop(a)).integer);
+}

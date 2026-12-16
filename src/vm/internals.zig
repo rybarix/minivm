@@ -38,6 +38,7 @@ const Opcode = enum(u8) {
     dup = 0x1d,
     drop = 0x1e,
     // concat = 0x1f,
+    call_host = 0x20,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -66,6 +67,52 @@ pub const Program = struct {
     /// Indexed by `push_const imm24`. Scalars only for now; `loadProgram`
     /// rejects anything else (an array ref means nothing before the program runs).
     constants: []const Value = &.{},
+    /// Host functions the program calls, indexed by `call_host imm24`. Only
+    /// signatures: the host supplies the functions (`Vm.host_functions`).
+    imports: []const HostImport = &.{},
+};
+
+/// A host function's signature, as the program expects it.
+pub const HostImport = struct {
+    arity: u8,
+    /// At most `max_host_results`.
+    return_count: u8,
+};
+
+/// Most results a host function can return. Results go to a fixed buffer
+/// in the VM, so `loadProgram` rejects imports that return more.
+pub const max_host_results = 16;
+
+/// What a host function tells the VM when it returns.
+pub const HostResult = enum {
+    /// `results` is filled in, and the guest continues right away.
+    returned,
+    /// The answer comes later (e.g. a fetch): `run` (or `resumeWith`)
+    /// returns with the VM `.suspended`, and the host finishes the call
+    /// with `resumeWith(results)` or ends the run with `abortHostCall()`.
+    suspended,
+};
+
+/// A function the host provides to the guest.
+///
+/// `args` are the guest's arguments: any Values, array refs included. They
+/// stay on the guest's stack (so they stay alive) until the call completes,
+/// even while the VM is suspended. `results` has exactly `return_count`
+/// slots, all nil. Fill them in before returning `.returned`. Result refs
+/// are checked: anything but a real array traps with IllegalRef.
+///
+/// Returning an error ends the run: the guest traps with HostError. For a
+/// failure the guest should handle (a failed fetch, a missing file), return
+/// it as a value instead, e.g. results `(ok: boolean, value)`.
+///
+/// To read or build arrays, use the Vm's host API (`arrayNew`, `arrayGet`,
+/// ...). No GC runs while host code runs or the VM is suspended, so every
+/// ref the host holds stays valid until the call completes.
+pub const HostFn = struct {
+    arity: u8,
+    return_count: u8,
+    func: *const fn (ctx: ?*anyopaque, vm: *Vm, args: []const Value, results: []Value) anyerror!HostResult,
+    ctx: ?*anyopaque = null,
 };
 
 pub const LoadError = error{
@@ -75,6 +122,8 @@ pub const LoadError = error{
     InvalidFunction,
     /// A constant isn't a scalar.
     InvalidConstant,
+    /// An import returns more than `max_host_results` values.
+    InvalidImport,
 };
 
 /// A Program that passed `loadProgram`. Create it only through
@@ -87,6 +136,8 @@ pub const LoadedProgram = struct {
     functions: []const FnProto = &.{},
     /// Scalars only.
     constants: []const Value = &.{},
+    /// Every entry has `return_count <= max_host_results`.
+    imports: []const HostImport = &.{},
 };
 
 /// Checks a Program once, before any VM runs it.
@@ -104,11 +155,15 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
     for (program.constants) |value| {
         if (!isScalar(value)) return LoadError.InvalidConstant;
     }
+    for (program.imports) |import| {
+        if (import.return_count > max_host_results) return LoadError.InvalidImport;
+    }
 
     return .{
         .code = program.code,
         .functions = program.functions,
         .constants = program.constants,
+        .imports = program.imports,
     };
 }
 
@@ -406,6 +461,11 @@ pub const VmTrapError = error{
     IndexOutOfBounds,
     /// The run used up its fuel (`Vm.fuel`).
     OutOfFuel,
+    /// `call_host` with an index outside the program's imports.
+    IllegalImport,
+    /// A host function returned an error, or the host ended a suspended
+    /// call with `abortHostCall`.
+    HostError,
     /// The entry function returned something other than nil, integer,
     /// float or boolean. Heap values can't leave the VM until copy-out exists.
     NonScalarResult,
@@ -422,6 +482,10 @@ pub const RunError = error{
     ArityMismatch,
     /// Only nil, integer, float and boolean cross the host boundary for now.
     NonScalarArgument,
+    /// An import has no host function at its index, or their signatures differ.
+    ImportMismatch,
+    /// `resumeWith` / `abortHostCall` only work on a SUSPENDED VM.
+    NotSuspended,
 } || VmTrapError;
 
 /// Values that can cross the host <-> VM boundary as-is: they carry no
@@ -439,10 +503,22 @@ pub const State = enum {
     ready,
     /// Executing guest code.
     running,
+    /// Paused in a host call that returned `.suspended`, waiting for
+    /// `resumeWith` or `abortHostCall`.
+    suspended,
     /// The run ended normally (`ret` from the entry frame, or `halt`).
     finished,
     /// The run ended with a trap. Terminal until reset.
     trapped,
+};
+
+/// A host call that returned `.suspended`. Its arguments are still the
+/// top `arity` operands of the current frame.
+const PendingHostCall = struct {
+    /// The `call_host` instruction, for trapIp.
+    ip: u32 = 0,
+    arity: u8 = 0,
+    return_count: u8 = 0,
 };
 
 pub const Vm = struct {
@@ -464,6 +540,11 @@ pub const Vm = struct {
     gc_stress: bool = false,
     /// Collections so far. Never reset by the VM.
     gc_runs: u64 = 0,
+    /// The program's imports, by index. `run` checks that every import has
+    /// a host function here with the same signature.
+    host_functions: []const HostFn = &.{},
+    /// The host call a SUSPENDED VM is waiting on.
+    pending: PendingHostCall = .{},
     /// Instructions the guest may still execute. Each one costs 1.
     /// At 0 the run traps with OutOfFuel before executing the next instruction.
     fuel: u64 = @import("std").math.maxInt(u64),
@@ -580,6 +661,7 @@ pub const Vm = struct {
     /// Bounded by `fuel`: an endless loop traps with OutOfFuel.
     pub fn run(vm: *Vm, index: usize, args: []const Value) RunError!void {
         if (vm.state != .ready) return RunError.NotReady;
+        try vm.checkImports();
         if (index >= vm.program.functions.len) return RunError.IllegalFunction;
         const entry = vm.program.functions[index];
         if (args.len != entry.arity) return RunError.ArityMismatch;
@@ -607,6 +689,87 @@ pub const Vm = struct {
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];
+    }
+
+    /// Finishes the host call a SUSPENDED VM is waiting on, with `values`
+    /// as its results, and continues the run until it finishes, traps or
+    /// suspends again. Rejected without any change (the VM stays suspended)
+    /// if the count is wrong or a result ref isn't a real array.
+    pub fn resumeWith(vm: *Vm, values: []const Value) RunError!void {
+        if (vm.state != .suspended) return RunError.NotSuspended;
+        if (values.len != vm.pending.return_count) return RunError.ReturnCountMismatch;
+        for (values) |value| {
+            try vm.checkHostValue(value);
+        }
+
+        vm.state = .running;
+        vm.finishHostCall(vm.pending.arity, values) catch |err| {
+            vm.state = .trapped;
+            vm.trap_ip = vm.pending.ip;
+            return err;
+        };
+        try vm.execute();
+    }
+
+    /// Ends the run of a SUSPENDED VM: the guest traps with HostError at
+    /// the `call_host`. For when the guest can't or shouldn't continue
+    /// (shutdown, a time limit). A failure the guest should handle is a
+    /// value: pass it with `resumeWith`.
+    pub fn abortHostCall(vm: *Vm) RunError!void {
+        if (vm.state != .suspended) return RunError.NotSuspended;
+        vm.state = .trapped;
+        vm.trap_ip = vm.pending.ip;
+        return VmTrapError.HostError;
+    }
+
+    // --- Host API: reading and building guest arrays ---
+    //
+    // For host functions, and for the host while the VM is suspended (e.g.
+    // to build a fetch response before `resumeWith`). Array refs are
+    // handles: pass them back to these functions, never compute with them.
+    // Every call is checked like the guest's own instructions: a made-up
+    // ref fails with IllegalRef, it never reaches memory.
+    //
+    // These never collect garbage, and no GC runs while host code runs or
+    // the VM is suspended: every ref the host holds stays valid until the
+    // guest runs again. The cost: an allocation can fail with HeapExhausted
+    // even when the heap holds garbage.
+
+    /// A new empty array with room for `capacity` elements.
+    pub fn arrayNew(vm: *Vm, capacity: u32) array.ArrayError!Ref {
+        return array.new(&vm.heap, capacity);
+    }
+
+    pub fn arrayLen(vm: *const Vm, ref: Ref) array.ArrayError!u32 {
+        return array.len(&vm.heap, ref);
+    }
+
+    pub fn arrayGet(vm: *const Vm, ref: Ref, index: i64) array.ArrayError!Value {
+        return array.get(&vm.heap, ref, index);
+    }
+
+    pub fn arraySet(vm: *Vm, ref: Ref, index: i64, value: Value) array.ArrayError!void {
+        try vm.checkHostValue(value);
+        return array.set(&vm.heap, ref, index, value);
+    }
+
+    pub fn arrayPush(vm: *Vm, ref: Ref, value: Value) array.ArrayError!void {
+        try vm.checkHostValue(value);
+        return array.push(&vm.heap, ref, value);
+    }
+
+    pub fn arrayPop(vm: *Vm, ref: Ref) array.ArrayError!Value {
+        return array.pop(&vm.heap, ref);
+    }
+
+    /// Every import has a host function at its index with the same signature.
+    fn checkImports(vm: *const Vm) RunError!void {
+        const imports = vm.program.imports;
+        if (imports.len > vm.host_functions.len) return RunError.ImportMismatch;
+        for (imports, vm.host_functions[0..imports.len]) |import, host| {
+            if (import.arity != host.arity or import.return_count != host.return_count)
+                return RunError.ImportMismatch;
+        }
     }
 
     /// Where the run trapped: the ip of the faulting instruction, null
@@ -787,6 +950,65 @@ pub const Vm = struct {
         try vm.collect();
     }
 
+    /// Calls host function `index`. Its arguments are the top `arity`
+    /// operands. They stay there while the host runs (and while the VM is
+    /// suspended), so array arguments stay GC roots. When the call completes
+    /// they're replaced by the results.
+    fn handleCallHost(vm: *Vm, index: u24) VmTrapError!void {
+        // run() checked the import against the host function's signature.
+        if (index >= vm.program.imports.len or index >= vm.host_functions.len)
+            return VmTrapError.IllegalImport;
+        const host = vm.host_functions[index];
+        if (host.return_count > max_host_results) return VmTrapError.IllegalImport;
+
+        const frame = try vm.activeFrame();
+        const ops = try vm.frameOperands(frame);
+        if (ops.sp < host.arity) return VmTrapError.StackUnderflow;
+        // Checked before calling out: the results must fit where the
+        // arguments are, or the host would act on a call that then traps.
+        if (host.return_count > ops.storage.len - (ops.sp - host.arity))
+            return VmTrapError.StackOverflow;
+
+        const args = ops.storage[ops.sp - host.arity .. ops.sp];
+        var host_results: [max_host_results]Value = @splat(Value.nilValue());
+        const outcome = host.func(host.ctx, vm, args, host_results[0..host.return_count]) catch
+            return VmTrapError.HostError;
+
+        switch (outcome) {
+            .returned => try vm.finishHostCall(host.arity, host_results[0..host.return_count]),
+            .suspended => {
+                vm.pending = .{ .ip = vm.ip - 1, .arity = host.arity, .return_count = host.return_count };
+                vm.state = .suspended; // execute() stops after this instruction
+            },
+        }
+    }
+
+    /// Completes a host call: its `arity` arguments on top of the operand
+    /// stack are replaced by `values`.
+    fn finishHostCall(vm: *Vm, arity: u8, values: []const Value) VmTrapError!void {
+        for (values) |value| {
+            try vm.checkHostValue(value);
+        }
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        if (ops.sp < arity) return VmTrapError.StackUnderflow;
+        ops.sp -= arity;
+        for (values) |value| {
+            try ops.push(value);
+        }
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// A Value from the host is safe to hand to the guest: an array ref must
+    /// name a real array object. (The host is trusted, but a made-up ref
+    /// would break every heap invariant, and the check is cheap.)
+    fn checkHostValue(vm: *const Vm, value: Value) error{IllegalRef}!void {
+        switch (value) {
+            .array => |ref| _ = array.len(&vm.heap, ref) catch return error.IllegalRef,
+            .nil, .integer, .float, .boolean => {},
+        }
+    }
+
     /// Pushes a new empty array with room for `capacity` elements.
     fn handleArrayNew(vm: *Vm, capacity: u24) VmTrapError!void {
         const frame = try vm.activeFrame();
@@ -941,6 +1163,7 @@ pub const Vm = struct {
             .array_pop => return try vm.handleArrayPop(),
             .dup => return try vm.handleDup(),
             .drop => return try vm.handleDrop(),
+            .call_host => return try vm.handleCallHost(instr.unsig.imm),
             _ => return VmTrapError.IllegalInstruction,
         }
     }
