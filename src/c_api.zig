@@ -25,7 +25,6 @@ const module_mod = api.vm.module;
 const heap_mod = api.vm.heap;
 const Vm = internals.Vm;
 const Frame = internals.Frame;
-const HostFn = internals.HostFn;
 const HostResult = internals.HostResult;
 const Value = api.vm.value.Value;
 const Slot = api.vm.value.Slot;
@@ -98,7 +97,7 @@ const Instance = struct {
     /// No program, and the whole region as heap.
     fn unload(inst: *Instance) void {
         inst.vm.program = .{};
-        inst.vm.host_functions = &.{};
+        inst.vm.bindings = &.{};
         inst.vm.heap = heap_mod.Heap.init(alignedRest(inst.region, 0));
         inst.vm.reset();
     }
@@ -261,15 +260,22 @@ fn load(inst: *Instance, bytes: []const u8) ApiError!void {
     const m = try module_mod.parse(a, bytes);
     const program = try internals.loadProgram(m.program());
 
+    // std. imports are the VM's builtins (loadProgram checked they exist).
+    // Every other import goes to the dispatcher.
     const entries = try a.alloc(HostEntry, m.imports.len);
-    const functions = try a.alloc(HostFn, m.imports.len);
-    for (m.imports, entries, functions, 0..) |import, *entry, *f, i| {
+    const bindings = try a.alloc(internals.Binding, m.imports.len);
+    for (m.imports, entries, bindings, 0..) |import, *entry, *b, i| {
         entry.* = .{ .instance = inst, .index = @intCast(i) };
-        f.* = .{ .arity = import.arity, .return_count = import.return_count, .func = hostTrampoline, .ctx = entry };
+        b.* = internals.Binding.forBuiltin(import.name) orelse .{ .host = .{
+            .arity = import.arity,
+            .return_count = import.return_count,
+            .func = hostTrampoline,
+            .ctx = entry,
+        } };
     }
 
     inst.vm.program = program;
-    inst.vm.host_functions = functions;
+    inst.vm.bindings = bindings;
     inst.vm.heap = heap_mod.Heap.init(alignedRest(inst.region, fba.end_index));
     inst.vm.reset();
 }

@@ -57,7 +57,7 @@ test "module round-trips a program, and the parsed program runs" {
         .stack = &stack,
         .frames = &frames,
         .program = try internals.loadProgram(p),
-        .host_functions = &.{.{ .arity = 2, .return_count = 1, .func = hostAdd }},
+        .bindings = &.{.{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } }},
     };
     try vm.run(0, &.{});
     try t.expectEqual(42, vm.results().?[0].integer);

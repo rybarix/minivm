@@ -144,10 +144,12 @@ uint64_t minivm_gc_runs(const MiniVm *vm);
  *
  * A module imports functions by name, like "app.fetch" (dot-separated
  * segments of letters, digits and `_`). Names starting with "std." are the
- * VM's builtins, which a host can't provide. After minivm_load, the host
- * looks up the imports with minivm_import to see which index is which.
+ * VM's builtins (see src/vm/builtins.zig): a module can only import ones
+ * that exist, with their signature, and the VM runs them itself. After
+ * minivm_load, the host looks up the imports with minivm_import to see which
+ * index is which, skipping std. ones.
  *
- * The guest calls imports by index. All of them go to one dispatcher per VM,
+ * The guest calls the other imports by index. They go to one dispatcher per VM,
  * which writes exactly `nresults` values into `results` (all nil on entry)
  * and returns one of the MINIVM_HOST_* codes. `args` stay valid, and every
  * array handle the host holds stays valid, until the call completes: no GC

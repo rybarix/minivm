@@ -2,6 +2,7 @@ const Value = @import("./value.zig").Value;
 const heap_mod = @import("./heap.zig");
 const array = @import("./array.zig");
 const gc = @import("./gc.zig");
+const builtins = @import("./builtins.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
@@ -68,8 +69,8 @@ pub const Program = struct {
     /// rejects anything else (an array ref means nothing before the program runs).
     constants: []const Value = &.{},
     /// Functions the program calls, indexed by `call_import imm24`. Only
-    /// names and signatures: the host supplies the functions
-    /// (`Vm.host_functions`), found by name with `LoadedProgram.findImport`.
+    /// names and signatures: `Vm.bindings` supplies the functions, the VM's
+    /// own for `std.` names and the host's for the rest.
     imports: []const Import = &.{},
 };
 
@@ -153,6 +154,36 @@ pub const HostFn = struct {
     ctx: ?*anyopaque = null,
 };
 
+pub const Builtin = builtins.Builtin;
+
+/// What an import is bound to: a host function, or for a `std.` name, the
+/// builtin of that name (`bindingFor` finds it).
+pub const Binding = union(enum) {
+    host: HostFn,
+    builtin: *const Builtin,
+
+    /// The binding for a `std.` import, null for any other name. Hosts
+    /// fill `Vm.bindings` with this for the imports they don't provide.
+    pub fn forBuiltin(name: []const u8) ?Binding {
+        if (!isBuiltinName(name)) return null;
+        return .{ .builtin = builtins.lookup(name) orelse return null };
+    }
+
+    fn arity(b: Binding) u8 {
+        return switch (b) {
+            .host => |h| h.arity,
+            .builtin => |f| f.arity,
+        };
+    }
+
+    fn returnCount(b: Binding) u8 {
+        return switch (b) {
+            .host => |h| h.return_count,
+            .builtin => |f| f.return_count,
+        };
+    }
+};
+
 pub const LoadError = error{
     /// `code.len` doesn't fit the u32 instruction pointer.
     ProgramTooLarge,
@@ -163,7 +194,8 @@ pub const LoadError = error{
     /// An import's name is malformed, or it returns more than
     /// `max_host_results` values.
     InvalidImport,
-    /// An import names a `std.` builtin this VM doesn't have.
+    /// An import names a `std.` builtin this VM doesn't have, or has with
+    /// another signature.
     UnknownBuiltin,
 };
 
@@ -177,8 +209,8 @@ pub const LoadedProgram = struct {
     functions: []const FnProto = &.{},
     /// Scalars only.
     constants: []const Value = &.{},
-    /// Every entry has a valid name outside `std.`, and
-    /// `return_count <= max_host_results`.
+    /// Every entry has a valid name, `return_count <= max_host_results`,
+    /// and a `std.` name is a builtin with the same signature.
     imports: []const Import = &.{},
 
     /// The index of the first import named `name`, for the host to bind its
@@ -211,8 +243,11 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
     for (program.imports) |import| {
         if (!validImportName(import.name)) return LoadError.InvalidImport;
         if (import.return_count > max_host_results) return LoadError.InvalidImport;
-        // No builtins yet: every `std.` name is unknown.
-        if (isBuiltinName(import.name)) return LoadError.UnknownBuiltin;
+        if (isBuiltinName(import.name)) {
+            const b = builtins.lookup(import.name) orelse return LoadError.UnknownBuiltin;
+            if (b.arity != import.arity or b.return_count != import.return_count)
+                return LoadError.UnknownBuiltin;
+        }
     }
 
     return .{
@@ -593,7 +628,7 @@ pub const Vm = struct {
     gc_runs: u64 = 0,
     /// The program's imports, by index. `run` checks that every import has
     /// a host function here with the same signature.
-    host_functions: []const HostFn = &.{},
+    bindings: []const Binding = &.{},
     /// The host call a SUSPENDED VM is waiting on.
     pending: PendingHostCall = .{},
     /// Instructions the guest may still execute. Each one costs 1.
@@ -834,13 +869,18 @@ pub const Vm = struct {
         vm.fuel -= amount;
     }
 
-    /// Every import has a host function at its index with the same signature.
+    /// Every import has a binding at its index with the same signature: the
+    /// builtin of its name for a `std.` import, a host function otherwise.
     fn checkImports(vm: *const Vm) RunError!void {
         const imports = vm.program.imports;
-        if (imports.len > vm.host_functions.len) return RunError.ImportMismatch;
-        for (imports, vm.host_functions[0..imports.len]) |import, host| {
-            if (import.arity != host.arity or import.return_count != host.return_count)
+        if (imports.len > vm.bindings.len) return RunError.ImportMismatch;
+        for (imports, vm.bindings[0..imports.len]) |import, binding| {
+            if (import.arity != binding.arity() or import.return_count != binding.returnCount())
                 return RunError.ImportMismatch;
+            switch (binding) {
+                .host => if (isBuiltinName(import.name)) return RunError.ImportMismatch,
+                .builtin => |b| if (b != builtins.lookup(import.name)) return RunError.ImportMismatch,
+            }
         }
     }
 
@@ -1022,35 +1062,45 @@ pub const Vm = struct {
         try vm.collect();
     }
 
-    /// Calls import `index`, for now always a host function. Its arguments are the top `arity`
-    /// operands. They stay there while the host runs (and while the VM is
-    /// suspended), so array arguments stay GC roots. When the call completes
-    /// they're replaced by the results.
+    /// Calls import `index`: a builtin or a host function. Its arguments are
+    /// the top `arity` operands. They stay there while the function runs
+    /// (and while the VM is suspended), so array arguments stay GC roots.
+    /// When the call completes they're replaced by the results.
     fn handleCallImport(vm: *Vm, index: u24) VmTrapError!void {
-        // run() checked the import against the host function's signature.
-        if (index >= vm.program.imports.len or index >= vm.host_functions.len)
+        // run() checked the binding against the import.
+        if (index >= vm.program.imports.len or index >= vm.bindings.len)
             return VmTrapError.IllegalImport;
-        const host = vm.host_functions[index];
-        if (host.return_count > max_host_results) return VmTrapError.IllegalImport;
+        const binding = vm.bindings[index];
+        const arity = binding.arity();
+        const return_count = binding.returnCount();
+        if (return_count > max_host_results) return VmTrapError.IllegalImport;
 
         const frame = try vm.activeFrame();
         const ops = try vm.frameOperands(frame);
-        if (ops.sp < host.arity) return VmTrapError.StackUnderflow;
+        if (ops.sp < arity) return VmTrapError.StackUnderflow;
         // Checked before calling out: the results must fit where the
-        // arguments are, or the host would act on a call that then traps.
-        if (host.return_count > ops.storage.len - (ops.sp - host.arity))
+        // arguments are, or the function would act on a call that then traps.
+        if (return_count > ops.storage.len - (ops.sp - arity))
             return VmTrapError.StackOverflow;
 
-        const args = ops.storage[ops.sp - host.arity .. ops.sp];
-        var host_results: [max_host_results]Value = @splat(Value.nilValue());
-        const outcome = host.func(host.ctx, vm, args, host_results[0..host.return_count]) catch
-            return VmTrapError.HostError;
-
-        switch (outcome) {
-            .returned => try vm.finishHostCall(host.arity, host_results[0..host.return_count]),
-            .suspended => {
-                vm.pending = .{ .ip = vm.ip - 1, .arity = host.arity, .return_count = host.return_count };
-                vm.state = .suspended; // execute() stops after this instruction
+        const args = ops.storage[ops.sp - arity .. ops.sp];
+        var values: [max_host_results]Value = @splat(Value.nilValue());
+        const call_results = values[0..return_count];
+        switch (binding) {
+            .builtin => |b| {
+                try b.func(vm, args, call_results);
+                try vm.finishHostCall(arity, call_results);
+            },
+            .host => |host| {
+                const outcome = host.func(host.ctx, vm, args, call_results) catch
+                    return VmTrapError.HostError;
+                switch (outcome) {
+                    .returned => try vm.finishHostCall(arity, call_results),
+                    .suspended => {
+                        vm.pending = .{ .ip = vm.ip - 1, .arity = arity, .return_count = return_count };
+                        vm.state = .suspended; // execute() stops after this instruction
+                    },
+                }
             },
         }
     }
@@ -1081,15 +1131,22 @@ pub const Vm = struct {
         }
     }
 
+    /// A new empty array with room for `capacity` elements, for
+    /// instructions and builtins. A GC safepoint: it may collect, so every
+    /// ref the caller still needs must be on the stack (below `vm.sp`).
+    pub fn allocArray(vm: *Vm, capacity: u32) VmTrapError!Ref {
+        try vm.stressCollect();
+        return array.new(&vm.heap, capacity) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try array.new(&vm.heap, capacity);
+        };
+    }
+
     /// Pushes a new empty array with room for `capacity` elements.
     fn handleArrayNew(vm: *Vm, capacity: u24) VmTrapError!void {
         const frame = try vm.activeFrame();
         var ops = try vm.frameOperands(frame);
-        try vm.stressCollect();
-        const ref = array.new(&vm.heap, capacity) catch |err| retry: {
-            try vm.collectAfter(err);
-            break :retry try array.new(&vm.heap, capacity);
-        };
+        const ref = try vm.allocArray(capacity);
         try ops.push(.{ .array = ref });
         vm.sp = frame.operand_base + ops.sp;
     }

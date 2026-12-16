@@ -306,10 +306,16 @@ class MiniVm {
     return this.x.minivm_charge_fuel(this.ptr, checkFuel(amount)) === 0;
   }
 
-  /** Lines up the host functions with the loaded module's imports. */
+  /** Lines up the host functions with the loaded module's imports. std.
+   * imports are the VM's builtins and never reach the host. */
   bind() {
     this.imported = this.imports;
     this.host = this.imported.map(({ name }) => Object.hasOwn(this.hostByName, name) ? this.hostByName[name] : undefined);
+  }
+
+  /** Imports the host must provide but doesn't. */
+  missingHostFunctions() {
+    return this.imported.filter((imp, i) => !imp.name.startsWith("std.") && this.host[i] === undefined).map((imp) => imp.name);
   }
 
   get state() { return this.ptr === 0 ? "disposed" : STATES[this.x.minivm_state(this.ptr)]; }
@@ -347,7 +353,7 @@ class MiniVm {
    * MiniVmTrap if the guest traps. */
   async run(entry = 0, args = []) {
     this.idle();
-    const missing = this.imported.filter((_, i) => this.host[i] === undefined).map((i) => i.name);
+    const missing = this.missingHostFunctions();
     if (missing.length > 0) throw new MiniVmError("ImportMismatch", `no host function for ${missing.join(", ")}`);
     if (this.state === "finished" || this.state === "trapped") this.reset();
     if (args.length > MAX_VALUES) throw new MiniVmError("ArityMismatch");

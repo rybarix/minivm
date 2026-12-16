@@ -126,6 +126,7 @@ static int bind(Host *host, MiniVm *vm) {
   for (uint32_t i = 0; i < n; i++) {
     const char *name = minivm_import(vm, i, NULL, NULL);
     host->bound[i] = FN_NONE;
+    if (strncmp(name, "std.", 4) == 0) continue; /* the VM's builtins */
     for (int f = FN_FETCH; f <= FN_ADD; f++) {
       if (strcmp(name, fn_names[f]) == 0) host->bound[i] = f;
     }
@@ -252,12 +253,23 @@ int main(void) {
   host.add_cost = 0;
   minivm_set_fuel(vm, UINT64_MAX);
 
-  /* std. names are the VM's builtins, and it has none yet. */
+  /* std. names are the VM's builtins: only real ones load. */
   Buf builtin = fetch_module("std.fetch");
   CHECK(strcmp(minivm_error_name(minivm_load(vm, builtin.bytes, builtin.len)), "UnknownBuiltin") == 0);
+  /* std.math.abs has fetch's signature, so it loads, and runs without the
+   * dispatcher: abs of an array is the guest's own TypeMismatch. */
+  Buf abs_module = fetch_module("std.math.abs");
+  CHECK(minivm_load(vm, abs_module.bytes, abs_module.len) == 0);
+  CHECK(bind(&host, vm));
+  int calls_before = host.fetch_calls;
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(vm), "TypeMismatch") == 0);
+  CHECK(minivm_trap_ip(vm) == 4);
+  CHECK(host.fetch_calls == calls_before);
   Buf bad_name = fetch_module("fetch");
   CHECK(strcmp(minivm_error_name(minivm_load(vm, bad_name.bytes, bad_name.len)), "InvalidImport") == 0);
   CHECK(minivm_load(vm, module.bytes, module.len) == 0);
+  CHECK(bind(&host, vm)); /* after every load: indexes may differ */
 
   /* A malformed module is rejected and leaves no program. */
   module.bytes[0] = 'X';

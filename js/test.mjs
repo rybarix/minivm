@@ -336,3 +336,36 @@ test("host functions charge fuel for their work", async () => {
   assert.equal(vm.chargeFuel(1), false);
   vm.dispose();
 });
+
+test("builtins need no host function and mix with host ones", async () => {
+  // return std.math.abs(app.get()) + len(std.array.slice(app.list(), 1, -1))
+  const vm = minivm.createVm({ host: { "app.get": () => -40, "app.list": () => [1, 2, 3, 4] } });
+  vm.load(program(
+    [
+      ins("call_import", 0), ins("call_import", 1),
+      ins("call_import", 2), ins("push_const", 0), ins("push_const", 1), ins("call_import", 3), ins("array_len"),
+      ins("add"), ins("ret"),
+    ],
+    {
+      constants: [1, -1],
+      imports: [
+        { name: "app.get", arity: 0, returnCount: 1 },
+        { name: "std.math.abs", arity: 1, returnCount: 1 },
+        { name: "app.list", arity: 0, returnCount: 1 },
+        { name: "std.array.slice", arity: 3, returnCount: 1 },
+      ],
+    },
+  ));
+  assert.deepEqual(await vm.run(), [42]);
+
+  // A builtin's trap is the guest's own, not a HostError.
+  vm.setHost({ "app.get": () => true, "app.list": () => [] });
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmTrap && e.trap === "TypeMismatch" && e.ip === 1);
+
+  // Wrong signature for a builtin: refused at load.
+  assert.throws(() => vm.load(program([ins("ret")], {
+    returnCount: 0,
+    imports: [{ name: "std.math.abs", arity: 2, returnCount: 1 }],
+  })), (e) => e.code === "UnknownBuiltin");
+  vm.dispose();
+});

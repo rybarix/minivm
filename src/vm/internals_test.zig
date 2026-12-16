@@ -1253,7 +1253,7 @@ test "gc in stress mode collects before every allocating instruction" {
 
 // --- host calls ---
 
-const HostFn = internals.HostFn;
+const Binding = internals.Binding;
 const HostResult = internals.HostResult;
 
 fn callHost(index: u24) Instruction {
@@ -1305,7 +1305,7 @@ test "host call returns its results to the guest" {
     var vm = Vm{
         .stack = &stack,
         .frames = &frames,
-        .host_functions = &.{.{ .arity = 2, .return_count = 1, .func = hostAdd }},
+        .bindings = &.{.{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } }},
         .program = try loadProgram(.{
             .code = &.{ k0, k1, callHost(0), k3, add_op, ret }, // add(2, 3) + 1
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
@@ -1325,7 +1325,7 @@ test "host function keeps state through its context" {
     var vm = Vm{
         .stack = &stack,
         .frames = &frames,
-        .host_functions = &.{.{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter }},
+        .bindings = &.{.{ .host = .{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter } }},
         .program = try loadProgram(.{
             .code = &.{ callHost(0), drop, callHost(0), drop, callHost(0), ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
@@ -1350,7 +1350,7 @@ test "host calls pass arrays both ways" {
             .frames = &frames,
             .heap = Heap.init(&memory),
             .gc_stress = gc_stress,
-            .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostIdentity }},
+            .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostIdentity } }},
             .program = try loadProgram(.{
                 .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
@@ -1366,11 +1366,11 @@ test "host calls pass arrays both ways" {
 
 test "host call traps" {
     var counter: i64 = 0;
-    const host_functions = [_]HostFn{
-        .{ .arity = 0, .return_count = 1, .func = hostFail },
-        .{ .arity = 0, .return_count = 1, .func = hostForgedRef },
-        .{ .arity = 2, .return_count = 1, .func = hostAdd },
-        .{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter },
+    const bindings = [_]Binding{
+        .{ .host = .{ .arity = 0, .return_count = 1, .func = hostFail } },
+        .{ .host = .{ .arity = 0, .return_count = 1, .func = hostForgedRef } },
+        .{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } },
+        .{ .host = .{ .arity = 0, .return_count = 1, .func = hostCount, .ctx = &counter } },
     };
     const imports = [_]internals.Import{
         .{ .name = "host.f", .arity = 0, .return_count = 1 },
@@ -1400,7 +1400,7 @@ test "host call traps" {
         var vm = Vm{
             .stack = &stack,
             .frames = &frames,
-            .host_functions = &host_functions,
+            .bindings = &bindings,
             .program = try loadProgram(.{
                 .code = case.code,
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = case.max_operands, .return_count = 0 }},
@@ -1415,12 +1415,12 @@ test "host call traps" {
 }
 
 test "run rejects imports the host doesn't match" {
-    const add_fn: HostFn = .{ .arity = 2, .return_count = 1, .func = hostAdd };
-    const TestCase = struct { name: []const u8, host_functions: []const HostFn };
+    const add_fn: Binding = .{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } };
+    const TestCase = struct { name: []const u8, bindings: []const Binding };
     const cases = [_]TestCase{
-        .{ .name = "missing", .host_functions = &.{} },
-        .{ .name = "arity differs", .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostAdd }} },
-        .{ .name = "return count differs", .host_functions = &.{.{ .arity = 2, .return_count = 2, .func = hostAdd }} },
+        .{ .name = "missing", .bindings = &.{} },
+        .{ .name = "arity differs", .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostAdd } }} },
+        .{ .name = "return count differs", .bindings = &.{.{ .host = .{ .arity = 2, .return_count = 2, .func = hostAdd } }} },
     };
 
     for (cases) |case| {
@@ -1429,7 +1429,7 @@ test "run rejects imports the host doesn't match" {
         var vm = Vm{
             .stack = &stack,
             .frames = &frames,
-            .host_functions = case.host_functions,
+            .bindings = case.bindings,
             .program = try loadProgram(.{
                 .code = &.{ret},
                 .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 }},
@@ -1438,7 +1438,7 @@ test "run rejects imports the host doesn't match" {
         };
         t.expectError(RunError.ImportMismatch, vm.run(0, &.{})) catch |e| return failed(case.name, e);
         t.expectEqual(.ready, vm.state) catch |e| return failed(case.name, e); // nothing ran
-        vm.host_functions = &.{add_fn}; // fixed: now it runs
+        vm.bindings = &.{add_fn}; // fixed: now it runs
         vm.run(0, &.{}) catch |e| return failed(case.name, e);
     }
 
@@ -1508,8 +1508,8 @@ test "vm host functions charge fuel for their work" {
     var stack: [8]Value = undefined;
     var frames: [1]Frame = undefined;
     var cost: u64 = 10;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .program = program, .host_functions = &.{
-        .{ .arity = 0, .return_count = 1, .func = hostExpensive, .ctx = &cost },
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = program, .bindings = &.{
+        .{ .host = .{ .arity = 0, .return_count = 1, .func = hostExpensive, .ctx = &cost } },
     } };
 
     // 4 instructions plus 2 * 10.
@@ -1549,7 +1549,7 @@ test "host call suspends the run and resumeWith continues it" {
     var vm = Vm{
         .stack = &stack,
         .frames = &frames,
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(fetch_program),
     };
 
@@ -1573,7 +1573,7 @@ test "resumeWith rejects bad results and leaves the VM suspended" {
     var vm = Vm{
         .stack = &stack,
         .frames = &frames,
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(fetch_program),
     };
 
@@ -1600,7 +1600,7 @@ test "a run can suspend many times, like an async loop on the host" {
     var vm = Vm{
         .stack = &stack,
         .frames = &frames,
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(.{
             .code = &.{ ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, st0, ld0, ld0, callHost(0), add_op, ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 1, .locals_count = 1, .max_operands = 2, .return_count = 1 }},
@@ -1630,7 +1630,7 @@ test "array arguments stay alive while the run is suspended" {
         .frames = &frames,
         .heap = Heap.init(&memory),
         .gc_stress = true,
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(.{
             .code = &.{ arrayNew(0), dup, k0, array_push, callHost(0), arrayNew(0), drop, k1, array_get, ret },
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 }},
@@ -1683,9 +1683,9 @@ test "host builds an array for the guest and reads one from it" {
             .frames = &frames,
             .heap = Heap.init(&memory),
             .gc_stress = gc_stress,
-            .host_functions = &.{
-                .{ .arity = 1, .return_count = 1, .func = hostRange },
-                .{ .arity = 1, .return_count = 1, .func = hostSum },
+            .bindings = &.{
+                .{ .host = .{ .arity = 1, .return_count = 1, .func = hostRange } },
+                .{ .host = .{ .arity = 1, .return_count = 1, .func = hostSum } },
             },
             .program = try loadProgram(.{
                 // range(5), a garbage allocation (a GC in stress mode), sum
@@ -1713,7 +1713,7 @@ test "host builds the response while the run is suspended" {
         .frames = &frames,
         .heap = Heap.init(&memory),
         .gc_stress = true,
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(.{
             .code = &.{
                 arrayNew(1), dup, k0, array_push, callHost(0), // r = fetch([7])
@@ -1750,7 +1750,7 @@ test "host allocations never collect: a full heap fails instead" {
         .stack = &stack,
         .frames = &frames,
         .heap = Heap.init(&memory),
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostRange }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostRange } }},
         .program = try loadProgram(.{
             .code = &.{ arrayNew(8), drop, k0, callHost(0), ret }, // 160 bytes of garbage, then range(20)
             .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 }},
@@ -1790,7 +1790,7 @@ test "reset brings any VM back to ready with an empty heap" {
         .stack = &stack,
         .frames = &frames,
         .heap = Heap.init(&memory),
-        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .bindings = &.{.{ .host = .{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request } }},
         .program = try loadProgram(fetch_program),
     };
 
