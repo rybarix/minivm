@@ -168,7 +168,8 @@ const error_names = [_][:0]const u8{
 
 /// Every error the API can report. The build fails if one has no code.
 const ApiError = module_mod.ModuleError || internals.LoadError || internals.RunError ||
-    api.vm.value.SlotError || @import("vm/array.zig").ArrayError || @import("vm/string.zig").StringError;
+    api.vm.value.SlotError || @import("vm/array.zig").ArrayError || @import("vm/string.zig").StringError ||
+    @import("vm/map.zig").MapError;
 
 comptime {
     @setEvalBranchQuota(100_000);
@@ -525,6 +526,48 @@ fn arrayPush(inst: *Instance, array: u32, slot: Slot) ApiError!void {
 export fn minivm_array_pop(inst: *Instance, array: u32, out: *Slot) i32 {
     const value = inst.vm.arrayPop(Ref.toRef(array)) catch |err| return report(inst, err);
     out.* = Slot.encode(value);
+    return report(inst, {});
+}
+
+// --- host API: maps ---
+
+export fn minivm_map_new(inst: *Instance, out: *Slot) i32 {
+    const ref = inst.vm.mapNew() catch |err| return report(inst, err);
+    out.* = Slot.encode(.{ .map = ref });
+    return report(inst, {});
+}
+
+export fn minivm_map_len(inst: *Instance, map: u32, out: *u32) i32 {
+    out.* = inst.vm.mapLen(Ref.toRef(map)) catch |err| return report(inst, err);
+    return report(inst, {});
+}
+
+/// The value for `key`: `found.*` is 1 and `out.*` the value, or `found.*`
+/// is 0 and `out.*` nil.
+export fn minivm_map_get(inst: *Instance, map: u32, key: *const Slot, out: *Slot, found: *i32) i32 {
+    const k = key.decode() catch |err| return report(inst, err);
+    const value = inst.vm.mapGet(Ref.toRef(map), k) catch |err| return report(inst, err);
+    found.* = @intFromBool(value != null);
+    out.* = Slot.encode(value orelse Value.nilValue());
+    return report(inst, {});
+}
+
+export fn minivm_map_set(inst: *Instance, map: u32, key: *const Slot, value: *const Slot) i32 {
+    const k = key.decode() catch |err| return report(inst, err);
+    const v = value.decode() catch |err| return report(inst, err);
+    return report(inst, inst.vm.mapSet(Ref.toRef(map), k, v));
+}
+
+/// The next entry from `cursor.*` on (start at 0), in insertion order:
+/// `found.*` is 1 with the entry in `key.*` and `value.*`, or 0 at the end.
+/// On an error nothing is written, the cursor included.
+export fn minivm_map_next(inst: *Instance, map: u32, cursor: *u32, key: *Slot, value: *Slot, found: *i32) i32 {
+    var at = cursor.*;
+    const entry = inst.vm.mapNext(Ref.toRef(map), &at) catch |err| return report(inst, err);
+    cursor.* = at;
+    found.* = @intFromBool(entry != null);
+    key.* = Slot.encode(if (entry) |e| e.key else Value.nilValue());
+    value.* = Slot.encode(if (entry) |e| e.value else Value.nilValue());
     return report(inst, {});
 }
 

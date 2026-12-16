@@ -10,6 +10,7 @@ pub const ValueTag = enum(u8) {
     boolean,
     array,
     string,
+    map,
 };
 
 pub const Value = union(ValueTag) {
@@ -20,6 +21,8 @@ pub const Value = union(ValueTag) {
     array: Ref,
     /// Immutable UTF-8 text (string.zig).
     string: Ref,
+    /// Keys to values, in insertion order (map.zig).
+    map: Ref,
 
     pub fn nilValue() Value {
         return .{ .nil = {} };
@@ -51,6 +54,10 @@ pub const Value = union(ValueTag) {
                 .string => |b| a.eql(b),
                 else => false,
             },
+            .map => |a| switch (rhs) {
+                .map => |b| a.eql(b),
+                else => false,
+            },
         };
     }
 };
@@ -69,7 +76,7 @@ pub const SlotError = error{
 pub const Slot = extern struct {
     /// Non-exhaustive: any byte is a valid Tag; unknown ones are rejected
     /// in `decode`.
-    pub const Tag = enum(u8) { nil, integer, float, boolean, array, string, _ };
+    pub const Tag = enum(u8) { nil, integer, float, boolean, array, string, map, _ };
 
     tag: Tag,
     _reserved: [7]u8 = @splat(0),
@@ -92,6 +99,7 @@ pub const Slot = extern struct {
             .boolean => |b| .{ .tag = .boolean, .as = .{ .raw = @intFromBool(b) } },
             .array => |r| .{ .tag = .array, .as = .{ .raw = r.offset() } },
             .string => |r| .{ .tag = .string, .as = .{ .raw = r.offset() } },
+            .map => |r| .{ .tag = .map, .as = .{ .raw = r.offset() } },
         };
     }
 
@@ -109,6 +117,8 @@ pub const Slot = extern struct {
             .array => .{ .array = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
             .string => .{ .string = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
+                return SlotError.IllegalRef) },
+            .map => .{ .map = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
             _ => SlotError.IllegalRef,
         };

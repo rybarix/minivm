@@ -424,3 +424,128 @@ test("string builtins and comparisons", async () => {
   assert.deepEqual(await vm.run(0, ["wörld 😀"]), [1, " 😀", true, "-7"]);
   vm.dispose();
 });
+
+test("maps cross the boundary: guest maps as Maps, Maps and objects as maps", async () => {
+  // fn(m) { m["seen"] = true, return m, len(m), m["n"], keys(m) }
+  const vm = minivm.createVm({ host: { "app.identity": (x) => x } });
+  vm.load(encodeModule({
+    code: [
+      ins("load_local", 0), ins("push_string", 0), ins("push_const", 0), ins("map_set"),
+      ins("load_local", 0), ins("call_import", 0),
+      ins("load_local", 0), ins("len"),
+      ins("load_local", 0), ins("push_string", 1), ins("map_get"),
+      ins("load_local", 0), ins("call_import", 1),
+      ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 4, locals: 1, maxOperands: 6 }],
+    constants: [true],
+    imports: [
+      { name: "app.identity", arity: 1, returnCount: 1 },
+      { name: "std.map.keys", arity: 1, returnCount: 1 },
+    ],
+    strings: ["seen", "n"],
+  }));
+
+  // A plain object goes in with string keys, and comes out as a Map.
+  const [m, n, value, keys] = await vm.run(0, [{ n: 1, nested: { list: [1, "two"] } }]);
+  assert.ok(m instanceof Map);
+  assert.deepEqual([...m.keys()], ["n", "nested", "seen"]); // insertion order
+  assert.deepEqual(m.get("nested"), new Map([["list", [1, "two"]]]));
+  assert.equal(n, 3);
+  assert.equal(value, 1);
+  assert.deepEqual(keys, ["n", "nested", "seen"]);
+
+  // A Map keeps its key types: 1 and "1" are different keys.
+  const [m2] = await vm.run(0, [new Map([[1, "int"], ["1", "str"], [null, "nil"]])]);
+  assert.deepEqual([...m2], [[1, "int"], ["1", "str"], [null, "nil"], ["seen", true]]);
+
+  // { float: x } is still a float, and cycles are refused going in.
+  const [m3] = await vm.run(0, [{ f: { float: 2 } }]);
+  assert.equal(m3.get("f"), 2);
+  const cyclic = {};
+  cyclic.self = cyclic;
+  await assert.rejects(vm.run(0, [cyclic]), /cyclic/);
+  vm.dispose();
+});
+
+test("a guest map that contains itself comes out as a cycle", async () => {
+  // m = {}, m["self"] = m, return m
+  const vm = minivm.createVm();
+  vm.load(encodeModule({
+    code: [ins("map_new"), ins("store_local", 0), ins("load_local", 0), ins("push_string", 0), ins("load_local", 0), ins("map_set"), ins("load_local", 0), ins("ret")],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 1, maxOperands: 3 }],
+    strings: ["self"],
+  }));
+  const [m] = await vm.run();
+  assert.equal(m.get("self"), m);
+  vm.dispose();
+});
+
+test("map keys that only one side tells apart throw instead of losing an entry", async () => {
+  // Going in: JS keeps 1 and 1n apart, the guest doesn't. Same for two float boxes.
+  const vm = minivm.createVm();
+  vm.load(encodeModule({
+    code: [ins("load_local", 0), ins("len"), ins("ret")],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 1, locals: 1, maxOperands: 1 }],
+  }));
+  await assert.rejects(vm.run(0, [new Map([[1, "a"], [1n, "b"]])]), (e) => e instanceof TypeError && /collide in the guest/.test(e.message));
+  await assert.rejects(vm.run(0, [new Map([[{ float: 1 }, "a"], [{ float: 1 }, "b"]])]), /collide in the guest/);
+  assert.deepEqual(await vm.run(0, [new Map([[1, "a"], [{ float: 1 }, "b"]])]), [2]); // int and float: distinct in both
+
+  // Coming out: guest 1 and 1.0 are different keys, JS can't tell them apart.
+  // m = {}, m[1] = 1, m[1.0] = 2, return m
+  vm.load(encodeModule({
+    code: [
+      ins("map_new"), ins("store_local", 0),
+      ins("load_local", 0), ins("push_const", 0), ins("push_const", 0), ins("map_set"),
+      ins("load_local", 0), ins("push_const", 1), ins("push_const", 1), ins("map_set"),
+      ins("load_local", 0), ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 1, maxOperands: 3 }],
+    constants: [1, { float: 1 }],
+  }));
+  await assert.rejects(vm.run(), (e) => e instanceof TypeError && /collide in JavaScript/.test(e.message));
+  vm.dispose();
+});
+
+test("maps nest as keys and values, and the remaining collisions throw", async () => {
+  const vm = minivm.createVm({ host: { "app.identity": (x) => x } });
+  vm.load(encodeModule({
+    code: [ins("load_local", 0), ins("call_import", 0), ins("ret")],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 1, locals: 1, maxOperands: 1 }],
+    imports: [{ name: "app.identity", arity: 1, returnCount: 1 }],
+  }));
+
+  // Maps and arrays as keys and values, several levels deep, through a host
+  // call and back: every conversion reuses the same scratch slots.
+  const inner = new Map([["deep", [1, new Map([[2, "two"]])]]]);
+  const keyArray = [1, 2];
+  const input = new Map([[keyArray, inner], [inner, "map as key"], ["list", [new Map([["x", 1]]), []]]]);
+  const [out] = await vm.run(0, [input]);
+  const entries = [...out];
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries[0][0], [1, 2]); // a copy, so compare by value
+  assert.deepEqual(entries[0][1], inner);
+  assert.deepEqual(entries[1][0], inner);
+  assert.equal(entries[1][1], "map as key");
+  assert.deepEqual(out.get("list"), [new Map([["x", 1]]), []]);
+
+  // Lone surrogates both become U+FFFD going in: a collision.
+  await assert.rejects(vm.run(0, [new Map([["\uD800", 1], ["\uDC00", 2]])]), /collide in the guest/);
+  vm.dispose();
+
+  // Coming out: guest 0 and -0.0 are different keys, JS Map's aren't.
+  const vm2 = minivm.createVm();
+  vm2.load(encodeModule({
+    code: [
+      ins("map_new"), ins("store_local", 0),
+      ins("load_local", 0), ins("push_const", 0), ins("push_const", 0), ins("map_set"),
+      ins("load_local", 0), ins("push_const", 1), ins("push_const", 1), ins("map_set"),
+      ins("load_local", 0), ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 1, maxOperands: 3 }],
+    constants: [0, { float: -0 }],
+  }));
+  await assert.rejects(vm2.run(), /collide in JavaScript/);
+  vm2.dispose();
+});

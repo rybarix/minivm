@@ -53,6 +53,7 @@ enum {
   MINIVM_BOOLEAN = 3, /* as.raw is 0 or 1 */
   MINIVM_ARRAY = 4,   /* as.raw is the array's handle, see the array API */
   MINIVM_STRING = 5,  /* as.raw is the string's handle, see the string API */
+  MINIVM_MAP = 6,     /* as.raw is the map's handle, see the map API */
 };
 
 typedef struct {
@@ -198,6 +199,25 @@ int32_t minivm_array_get(MiniVm *vm, uint32_t array, uint32_t index, MiniVmValue
 int32_t minivm_array_set(MiniVm *vm, uint32_t array, uint32_t index, const MiniVmValue *value);
 int32_t minivm_array_push(MiniVm *vm, uint32_t array, const MiniVmValue *value);
 int32_t minivm_array_pop(MiniVm *vm, uint32_t array, MiniVmValue *out);
+
+/*
+ * Maps: keys to values, in insertion order. Any value is a key: strings
+ * match by content, arrays and maps by identity, integer 1 isn't float 1.0,
+ * NaN matches NaN and -0 matches 0. Handles follow the array rules, and
+ * these never collect garbage either.
+ */
+int32_t minivm_map_new(MiniVm *vm, MiniVmValue *out);
+int32_t minivm_map_len(MiniVm *vm, uint32_t map, uint32_t *out);
+
+/* *found is 1 and *out the value, or *found is 0 and *out nil. */
+int32_t minivm_map_get(MiniVm *vm, uint32_t map, const MiniVmValue *key, MiniVmValue *out, int32_t *found);
+int32_t minivm_map_set(MiniVm *vm, uint32_t map, const MiniVmValue *key, const MiniVmValue *value);
+
+/* Iterates in insertion order: start with *cursor = 0 and call until *found
+ * is 0. Each call stores the next entry and advances *cursor. Don't change
+ * the map while iterating. */
+int32_t minivm_map_next(MiniVm *vm, uint32_t map, uint32_t *cursor, MiniVmValue *key,
+                        MiniVmValue *value, int32_t *found);
 
 /*
  * Strings: immutable UTF-8, passed as their handle (`as.raw` of a

@@ -4,6 +4,7 @@ const array = @import("./array.zig");
 const gc = @import("./gc.zig");
 const builtins = @import("./builtins.zig");
 const string = @import("./string.zig");
+const map = @import("./map.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
@@ -32,7 +33,7 @@ const Opcode = enum(u8) {
     gt = 0x15,
     ge = 0x16,
     array_new = 0x17,
-    /// Elements of an array, code points of a string.
+    /// Elements of an array, code points of a string, entries of a map.
     len = 0x18,
     array_get = 0x19,
     array_set = 0x1a,
@@ -43,6 +44,15 @@ const Opcode = enum(u8) {
     concat = 0x1f,
     call_import = 0x20,
     push_string = 0x21,
+    map_new = 0x22,
+    /// `[m, k]` -> m[k], or nil if k isn't there.
+    map_get = 0x23,
+    /// `[m, k, v]` -> nothing. Sets m[k] = v.
+    map_set = 0x24,
+    /// `[m, k]` -> whether k is there.
+    map_has = 0x25,
+    /// `[m, k]` -> whether k was there. Removes it.
+    map_delete = 0x26,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -598,7 +608,7 @@ pub const RunError = error{
 fn isScalar(value: Value) bool {
     return switch (value) {
         .nil, .integer, .float, .boolean => true,
-        .array, .string => false,
+        .array, .string, .map => false,
     };
 }
 
@@ -873,6 +883,42 @@ pub const Vm = struct {
 
     pub fn arrayPop(vm: *Vm, ref: Ref) array.ArrayError!Value {
         return array.pop(&vm.heap, ref);
+    }
+
+    /// A new empty map. Like the array API, never collects.
+    pub fn mapNew(vm: *Vm) heap_mod.HeapError!Ref {
+        return map.new(&vm.heap);
+    }
+
+    pub fn mapLen(vm: *const Vm, ref: Ref) heap_mod.HeapError!u32 {
+        return map.len(&vm.heap, ref);
+    }
+
+    /// The value for `key`, or null. Costs the guest no fuel.
+    pub fn mapGet(vm: *const Vm, ref: Ref, key: Value) map.MapError!?Value {
+        try vm.checkHostValue(key);
+        var unlimited: u64 = @import("std").math.maxInt(u64);
+        return map.get(&vm.heap, ref, key, .{ .fuel = &unlimited });
+    }
+
+    /// Sets `key` to `value`, growing the map if needed. Never collects, so
+    /// growing can fail with HeapExhausted even when the heap holds garbage.
+    pub fn mapSet(vm: *Vm, ref: Ref, key: Value, value: Value) map.MapError!void {
+        try vm.checkHostValue(key);
+        try vm.checkHostValue(value);
+        var unlimited: u64 = @import("std").math.maxInt(u64);
+        const m: map.Meter = .{ .fuel = &unlimited };
+        if (try map.isFull(&vm.heap, ref)) {
+            const g = try map.growth(&vm.heap, ref);
+            const blocks = try vm.allocMapStorage(g);
+            try map.rebuild(&vm.heap, ref, g, blocks[0], blocks[1], m);
+        }
+        try map.set(&vm.heap, ref, key, value, m);
+    }
+
+    /// The next entry from `cursor.*` on, in insertion order (start at 0).
+    pub fn mapNext(vm: *const Vm, ref: Ref, cursor: *u32) heap_mod.HeapError!?map.Entry {
+        return map.next(&vm.heap, ref, cursor);
     }
 
     /// A new string holding `text`, which must be valid UTF-8. Like the
@@ -1197,6 +1243,7 @@ pub const Vm = struct {
         switch (value) {
             .array => |ref| _ = array.len(&vm.heap, ref) catch return error.IllegalRef,
             .string => |ref| _ = string.len(&vm.heap, ref) catch return error.IllegalRef,
+            .map => |ref| _ = map.len(&vm.heap, ref) catch return error.IllegalRef,
             .nil, .integer, .float, .boolean => {},
         }
     }
@@ -1228,6 +1275,7 @@ pub const Vm = struct {
         const n = switch (try ops.pop()) {
             .array => |ref| try array.len(&vm.heap, ref),
             .string => |ref| try string.len(&vm.heap, ref),
+            .map => |ref| try map.len(&vm.heap, ref),
             else => return VmTrapError.TypeMismatch,
         };
         try ops.push(.{ .integer = n });
@@ -1290,6 +1338,94 @@ pub const Vm = struct {
         @memcpy(out[a_bytes..], try string.bytesAfterAlloc(&vm.heap, b, b_bytes, ref));
         try ops.push(.{ .string = ref });
         vm.sp = frame.operand_base + ops.sp;
+    }
+
+    // --- maps ---
+
+    /// What map operations charge: the guest's fuel.
+    fn meter(vm: *Vm) map.Meter {
+        return .{ .fuel = &vm.fuel };
+    }
+
+    /// Makes room in a full map: new storage with room for twice its live
+    /// entries. A GC safepoint. Both blocks are allocated with no collection
+    /// in between (neither is reachable until `rebuild` links them in), and
+    /// if the second doesn't fit, the first is garbage for the collection
+    /// before the retry.
+    fn growMap(vm: *Vm, ref: Ref, m: map.Meter) VmTrapError!void {
+        const g = try map.growth(&vm.heap, ref);
+        try vm.stressCollect();
+        const blocks = vm.allocMapStorage(g) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try vm.allocMapStorage(g);
+        };
+        try map.rebuild(&vm.heap, ref, g, blocks[0], blocks[1], m);
+    }
+
+    fn allocMapStorage(vm: *Vm, g: map.Growth) heap_mod.HeapError![2]Ref {
+        const slots = try vm.heap.alloc(.values, g.slotsBytes());
+        const table = try vm.heap.alloc(.table, g.tableBytes());
+        return .{ slots, table };
+    }
+
+    fn handleMapNew(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        try vm.stressCollect();
+        const ref = map.new(&vm.heap) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try map.new(&vm.heap);
+        };
+        try ops.push(.{ .map = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleMapGet(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const key = try ops.pop();
+        const ref = try popMap(&ops);
+        const value = try map.get(&vm.heap, ref, key, vm.meter()) orelse Value.nilValue();
+        try ops.push(value);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleMapSet(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const value = try ops.pop();
+        const key = try ops.pop();
+        const ref = try popMap(&ops);
+        // Popped, but still below vm.sp: the GC sees all three if growing collects.
+        if (try map.isFull(&vm.heap, ref)) try vm.growMap(ref, vm.meter());
+        try map.set(&vm.heap, ref, key, value, vm.meter());
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleMapHas(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const key = try ops.pop();
+        const ref = try popMap(&ops);
+        const found = try map.get(&vm.heap, ref, key, vm.meter()) != null;
+        try ops.push(.{ .boolean = found });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleMapDelete(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const key = try ops.pop();
+        const ref = try popMap(&ops);
+        try ops.push(.{ .boolean = try map.delete(&vm.heap, ref, key, vm.meter()) });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn popMap(ops: *OperandStack) VmTrapError!Ref {
+        return switch (try ops.pop()) {
+            .map => |ref| ref,
+            else => VmTrapError.TypeMismatch,
+        };
     }
 
     fn popString(ops: *OperandStack) VmTrapError!Ref {
@@ -1427,6 +1563,11 @@ pub const Vm = struct {
             .len => return try vm.handleLen(),
             .concat => return try vm.handleConcat(),
             .push_string => return try vm.handlePushString(instr.unsig.imm),
+            .map_new => return try vm.handleMapNew(),
+            .map_get => return try vm.handleMapGet(),
+            .map_set => return try vm.handleMapSet(),
+            .map_has => return try vm.handleMapHas(),
+            .map_delete => return try vm.handleMapDelete(),
             .array_get => return try vm.handleArrayGet(),
             .array_set => return try vm.handleArraySet(),
             .array_push => return try vm.handleArrayPush(),

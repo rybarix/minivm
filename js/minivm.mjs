@@ -15,12 +15,15 @@
 // Values: null/undefined are nil, booleans are booleans, integers (numbers
 // with no fraction, or BigInts) are integers, other numbers are floats
 // (`{ float: 2 }` forces a float), strings are strings (as UTF-8, so a lone
-// surrogate becomes U+FFFD). Arrays and strings are copied in and out. Guest
-// integers come back as numbers, or as BigInts beyond 2^53.
+// surrogate becomes U+FFFD). Guest maps come out as Maps, and Maps and plain
+// objects (string keys, except `{ float: x }`) go in as maps. Keys that are
+// distinct on one side but not the other (guest 1 and 1.0 are both JS 1, JS
+// 1 and 1n are both guest 1) throw a TypeError instead of losing an entry. Arrays, strings and maps are copied
+// in and out. Guest integers come back as numbers, or as BigInts beyond 2^53.
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
-const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5 };
+const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5, map: 6 };
 const STATES = ["ready", "running", "suspended", "finished", "trapped"];
 const HOST_RETURNED = 0;
 const HOST_SUSPENDED = 1;
@@ -44,6 +47,7 @@ export const opcodes = {
   ne: 0x12, lt: 0x13, le: 0x14, gt: 0x15, ge: 0x16, array_new: 0x17,
   len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
   array_pop: 0x1c, dup: 0x1d, drop: 0x1e, concat: 0x1f, call_import: 0x20, push_string: 0x21,
+  map_new: 0x22, map_get: 0x23, map_set: 0x24, map_has: 0x25, map_delete: 0x26,
 };
 
 /** Fuel as a u64 BigInt. Infinity means no limit. */
@@ -137,6 +141,16 @@ export function encodeModule({ code = [], functions = [], constants = [], import
   return bytes;
 }
 
+/** An object literal or Object.create(null): goes into the guest as a map.
+ * Except `{ float: x }`, which forces a float. */
+function isPlainObject(v) {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Object.keys(v);
+  return !(keys.length === 1 && keys[0] === "float" && typeof v.float === "number");
+}
+
 /** A scalar's tag and 64-bit payload, or tag array for JS arrays. */
 function scalarBits(v) {
   if (v === null || v === undefined) return { tag: TAG.nil, bits: 0n };
@@ -207,7 +221,7 @@ class Runtime {
 
     // Arguments and results, plus two slots for API calls in between. It
     // holds the config while the VM is set up.
-    const scratchLen = (MAX_VALUES + 2) * SLOT;
+    const scratchLen = (MAX_VALUES + 4) * SLOT;
     const scratch = this.alloc(scratchLen);
     const dv = this.dv();
     dv.setUint32(scratch, stackSize, true);
@@ -241,7 +255,7 @@ class MiniVm {
     this.buffer = buffer;
     this.size = size;
     this.scratch = scratch; // MAX_VALUES slots for arguments and results
-    this.tmp = scratch + MAX_VALUES * SLOT; // 2 slots for API calls
+    this.tmp = scratch + MAX_VALUES * SLOT; // 4 slots for API calls
     this.scratchLen = scratchLen;
     this.hostByName = {}; // what setHost got
     this.host = []; // the same functions, by import index
@@ -491,6 +505,7 @@ class MiniVm {
    * guest heap. */
   toGuest(v, seen) {
     if (typeof v === "string") return this.stringToGuest(v);
+    if (v instanceof Map || isPlainObject(v)) return this.mapToGuest(v, seen);
     const s = scalarBits(v);
     if (s.tag !== TAG.array) return s;
     if (seen.has(v)) throw new TypeError("cyclic arrays can't be copied into the guest");
@@ -506,18 +521,73 @@ class MiniVm {
     return { tag: TAG.array, bits: BigInt(handle) };
   }
 
-  /** The guest value at `ptr` as a JS value. Arrays are copied out. */
+  /** A JS Map, or a plain object's own enumerable string keys, as a new
+   * guest map. */
+  mapToGuest(v, seen) {
+    if (seen.has(v)) throw new TypeError("cyclic maps can't be copied into the guest");
+    seen.add(v);
+    this.check(this.x.minivm_map_new(this.ptr, this.tmp));
+    const handle = Number(this.rt.dv().getBigUint64(this.tmp + 8, true)); // a u32
+    for (const [key, value] of v instanceof Map ? v : Object.entries(v)) {
+      // Both converted before either is written: converting uses tmp too.
+      const k = this.toGuest(key, seen);
+      const val = this.toGuest(value, seen);
+      this.writeSlot(this.tmp, k.tag, k.bits);
+      this.writeSlot(this.tmp + SLOT, val.tag, val.bits);
+      const foundAt = this.tmp + 3 * SLOT;
+      this.check(this.x.minivm_map_get(this.ptr, handle, this.tmp, this.tmp + 2 * SLOT, foundAt));
+      if (this.rt.dv().getInt32(foundAt, true) !== 0) {
+        throw new TypeError(`map keys collide in the guest: ${String(key)} matches an earlier key`);
+      }
+      this.check(this.x.minivm_map_set(this.ptr, handle, this.tmp, this.tmp + SLOT));
+    }
+    seen.delete(v);
+    return { tag: TAG.map, bits: BigInt(handle) };
+  }
+
+  /** The guest value at `ptr` as a JS value. Arrays, strings and maps are
+   * copied out. */
   readValue(ptr, copies) {
     const dv = this.rt.dv();
-    const tag = dv.getUint8(ptr);
-    const bits = dv.getBigUint64(ptr + 8, true);
+    return this.fromGuest(dv.getUint8(ptr), dv.getBigUint64(ptr + 8, true), copies);
+  }
+
+  /** A guest value, as its tag and 64-bit payload, as a JS value. */
+  fromGuest(tag, bits, copies) {
     switch (tag) {
       case TAG.nil: return null;
       case TAG.boolean: return bits !== 0n;
-      case TAG.float: return dv.getFloat64(ptr + 8, true);
+      case TAG.float: {
+        const dv = new DataView(new ArrayBuffer(8));
+        dv.setBigUint64(0, bits, true);
+        return dv.getFloat64(0, true);
+      }
       case TAG.integer: {
-        const i = dv.getBigInt64(ptr + 8, true);
+        const i = BigInt.asIntN(64, bits);
         return i >= BigInt(Number.MIN_SAFE_INTEGER) && i <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(i) : i;
+      }
+      case TAG.map: {
+        const handle = Number(bits);
+        if (copies.has(handle)) return copies.get(handle);
+        const out = new Map();
+        copies.set(handle, out);
+        // tmp: the key, the value, then the cursor and `found`. The cursor
+        // lives in JS: converting an entry may iterate another map.
+        const keyAt = this.tmp, valueAt = this.tmp + SLOT, cursorAt = this.tmp + 2 * SLOT, foundAt = cursorAt + 4;
+        let cursor = 0;
+        for (;;) {
+          this.rt.dv().setUint32(cursorAt, cursor, true);
+          this.check(this.x.minivm_map_next(this.ptr, handle, cursorAt, keyAt, valueAt, foundAt));
+          const dv = this.rt.dv();
+          if (dv.getInt32(foundAt, true) === 0) break;
+          cursor = dv.getUint32(cursorAt, true);
+          const k = [dv.getUint8(keyAt), dv.getBigUint64(keyAt + 8, true)];
+          const v = [dv.getUint8(valueAt), dv.getBigUint64(valueAt + 8, true)];
+          const key = this.fromGuest(k[0], k[1], copies);
+          if (out.has(key)) throw new TypeError(`map keys collide in JavaScript: guest keys ${String(key)} (integer and float)`);
+          out.set(key, this.fromGuest(v[0], v[1], copies));
+        }
+        return out;
       }
       case TAG.string: {
         this.check(this.x.minivm_string_bytes(this.ptr, Number(bits), this.tmp, this.tmp + 4));

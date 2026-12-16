@@ -316,6 +316,56 @@ int main(void) {
   CHECK(minivm_string_new(vm, NULL, 0, &text) == 0); /* the empty string */
   minivm_reset(vm);
 
+  /* Maps: {"caf\xc3\xa9": 1, 2: 20}, through a run and back, in order. */
+  MiniVmValue map, key, value, got_key, got_value;
+  int32_t found = 0;
+  CHECK(minivm_map_new(vm, &map) == 0 && map.tag == MINIVM_MAP);
+  CHECK(minivm_string_new(vm, (const uint8_t *)cafe, 5, &key) == 0);
+  value = integer(1);
+  CHECK(minivm_map_set(vm, (uint32_t)map.as.raw, &key, &value) == 0);
+  key = integer(2);
+  value = integer(20);
+  CHECK(minivm_map_set(vm, (uint32_t)map.as.raw, &key, &value) == 0);
+  CHECK(minivm_run(vm, 0, &map, 1) == MINIVM_FINISHED);
+  CHECK(minivm_result(vm, 0, &result) == 0 && result.tag == MINIVM_MAP);
+  uint32_t n = 0;
+  CHECK(minivm_map_len(vm, (uint32_t)result.as.raw, &n) == 0 && n == 2);
+
+  /* A fresh string with the same text finds the entry. */
+  CHECK(minivm_string_new(vm, (const uint8_t *)cafe, 5, &key) == 0);
+  CHECK(minivm_map_get(vm, (uint32_t)result.as.raw, &key, &got_value, &found) == 0);
+  CHECK(found == 1 && got_value.as.integer == 1);
+  key = integer(3);
+  CHECK(minivm_map_get(vm, (uint32_t)result.as.raw, &key, &got_value, &found) == 0);
+  CHECK(found == 0 && got_value.tag == MINIVM_NIL);
+
+  uint32_t cursor = 0;
+  CHECK(minivm_map_next(vm, (uint32_t)result.as.raw, &cursor, &got_key, &got_value, &found) == 0);
+  CHECK(found == 1 && got_key.tag == MINIVM_STRING);
+  CHECK(minivm_map_next(vm, (uint32_t)result.as.raw, &cursor, &got_key, &got_value, &found) == 0);
+  CHECK(found == 1 && got_key.as.integer == 2 && got_value.as.integer == 20);
+  CHECK(minivm_map_next(vm, (uint32_t)result.as.raw, &cursor, &got_key, &got_value, &found) == 0);
+  CHECK(found == 0);
+  /* Growing through the host: 20 entries, past several capacities, in order. */
+  MiniVmValue big;
+  CHECK(minivm_map_new(vm, &big) == 0);
+  for (int i = 0; i < 20; i++) {
+    MiniVmValue k = integer(i), v = integer(i * i);
+    CHECK(minivm_map_set(vm, (uint32_t)big.as.raw, &k, &v) == 0);
+  }
+  CHECK(minivm_map_len(vm, (uint32_t)big.as.raw, &n) == 0 && n == 20);
+  cursor = 0;
+  for (int i = 0; i < 20; i++) {
+    CHECK(minivm_map_next(vm, (uint32_t)big.as.raw, &cursor, &got_key, &got_value, &found) == 0);
+    CHECK(found == 1 && got_key.as.integer == i && got_value.as.integer == (int64_t)i * i);
+  }
+  CHECK(minivm_map_next(vm, (uint32_t)big.as.raw, &cursor, &got_key, &got_value, &found) == 0 && found == 0);
+
+  MiniVmValue not_a_map;
+  CHECK(minivm_array_new(vm, 0, &not_a_map) == 0);
+  CHECK(strcmp(minivm_error_name(minivm_map_len(vm, (uint32_t)not_a_map.as.raw, &n)), "IllegalRef") == 0);
+  minivm_reset(vm);
+
   /* The smallest region the program fits in: below it the load fails, and
    * at it the heap is too small for the guest's first array. */
   size_t region = 0;

@@ -18,6 +18,7 @@
 const heap_mod = @import("./heap.zig");
 const value_mod = @import("./value.zig");
 const array = @import("./array.zig");
+const map = @import("./map.zig");
 
 const Heap = heap_mod.Heap;
 const Header = heap_mod.Header;
@@ -96,7 +97,7 @@ fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
 
 fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
     switch (value) {
-        .array, .string => |ref| try shade(heap, wl, ref),
+        .array, .string, .map => |ref| try shade(heap, wl, ref),
         .nil, .integer, .float, .boolean => {},
     }
 }
@@ -123,8 +124,16 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
             }
         },
         // Nothing points into free space.
-        // Bytes only: nothing to trace.
-        .string => {},
+        // A map object points to its entries (a `values` block, traced like
+        // array storage) and its table.
+        .map => {
+            const refs = map.storageRefs(heap, ref) catch return GcError.IllegalRef;
+            for (refs) |r| {
+                if (r) |storage_ref| try shade(heap, wl, storage_ref);
+            }
+        },
+        // Bytes and u32s only: nothing to trace.
+        .string, .table => {},
         .free, _ => return GcError.IllegalRef,
     }
     h.color = .black;

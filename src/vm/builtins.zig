@@ -20,6 +20,7 @@ const std = @import("std");
 const internals = @import("./internals.zig");
 const array = @import("./array.zig");
 const string = @import("./string.zig");
+const map = @import("./map.zig");
 const Value = @import("./value.zig").Value;
 
 const Vm = internals.Vm;
@@ -41,6 +42,8 @@ pub const all = [_]Builtin{
     .{ .name = "std.string.slice", .arity = 3, .return_count = 1, .func = stringSlice },
     .{ .name = "std.string.index_of", .arity = 2, .return_count = 1, .func = stringIndexOf },
     .{ .name = "std.string.from_int", .arity = 1, .return_count = 1, .func = stringFromInt },
+    .{ .name = "std.map.keys", .arity = 1, .return_count = 1, .func = mapKeys },
+    .{ .name = "std.map.values", .arity = 1, .return_count = 1, .func = mapValues },
 };
 
 comptime {
@@ -171,6 +174,40 @@ fn stringFromInt(vm: *Vm, args: []const Value, results: []Value) VmTrapError!voi
     const out = try vm.allocString(@intCast(text.len), @intCast(text.len));
     @memcpy(try string.bytesMut(&vm.heap, out), text);
     results[0] = .{ .string = out };
+}
+
+/// `keys(m)`: a new array of m's keys, in insertion order. A snapshot:
+/// changing the map afterwards doesn't change it. Costs a fuel per entry
+/// walked, deleted ones included (they stay until the map grows).
+fn mapKeys(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    results[0] = .{ .array = try mapToArray(vm, args[0], .key) };
+}
+
+/// `values(m)`: like `keys`, with the values.
+fn mapValues(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    results[0] = .{ .array = try mapToArray(vm, args[0], .value) };
+}
+
+fn mapToArray(vm: *Vm, arg: Value, comptime field: enum { key, value }) VmTrapError!@import("./heap.zig").Ref {
+    const ref = switch (arg) {
+        .map => |r| r,
+        else => return VmTrapError.TypeMismatch,
+    };
+    const n = try map.len(&vm.heap, ref);
+    try vm.chargeWork(try map.walkLen(&vm.heap, ref));
+    // May collect: the map is an argument, still on the stack.
+    const out = try vm.allocArray(n);
+    var cursor: u32 = 0;
+    var pushed: u32 = 0;
+    while (try map.next(&vm.heap, ref, &cursor)) |entry| : (pushed += 1) {
+        // Capacity is the entry count, so these pushes never allocate. More
+        // live entries than that means a corrupted map: trap before a push
+        // would grow the array (a second allocation).
+        if (pushed == n) return VmTrapError.IllegalRef;
+        try array.push(&vm.heap, out, if (field == .key) entry.key else entry.value);
+    }
+    if (pushed != n) return VmTrapError.IllegalRef;
+    return out;
 }
 
 fn stringArg(v: Value) VmTrapError!@import("./heap.zig").Ref {

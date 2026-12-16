@@ -21,4 +21,6 @@ test {
     _ = @import("builtins_test.zig");
     _ = @import("string.zig");
     _ = @import("string_test.zig");
+    _ = @import("map.zig");
+    _ = @import("map_test.zig");
 }
