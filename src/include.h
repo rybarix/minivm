@@ -54,6 +54,8 @@ enum {
   MINIVM_ARRAY = 4,   /* as.raw is the array's handle, see the array API */
   MINIVM_STRING = 5,  /* as.raw is the string's handle, see the string API */
   MINIVM_MAP = 6,     /* as.raw is the map's handle, see the map API */
+  MINIVM_CLOSURE = 7, /* as.raw is the closure's handle: a function and its captures */
+  MINIVM_CELL = 8,    /* as.raw is the cell's handle: a box closures share */
 };
 
 typedef struct {
@@ -202,8 +204,8 @@ int32_t minivm_array_pop(MiniVm *vm, uint32_t array, MiniVmValue *out);
 
 /*
  * Maps: keys to values, in insertion order. Any value is a key: strings
- * match by content, arrays and maps by identity, integer 1 isn't float 1.0,
- * NaN matches NaN and -0 matches 0. Handles follow the array rules, and
+ * match by content, arrays, maps, closures and cells by identity, integer 1
+ * isn't float 1.0, NaN matches NaN and -0 matches 0. Handles follow the array rules, and
  * these never collect garbage either.
  */
 int32_t minivm_map_new(MiniVm *vm, MiniVmValue *out);

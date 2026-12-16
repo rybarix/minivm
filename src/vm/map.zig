@@ -13,8 +13,9 @@
 //! order, from the stored hashes: keys are never hashed twice.
 //!
 //! Key equality: strings by content, floats like JavaScript's SameValueZero
-//! (NaN matches NaN, -0 matches 0), arrays and maps by identity (safe: the
-//! GC never moves blocks), and integer 1 is not float 1.0.
+//! (NaN matches NaN, -0 matches 0), arrays, maps, closures and cells by
+//! identity (safe: the GC never moves blocks), and integer 1 is not float
+//! 1.0.
 //!
 //! Hashing is deterministic, so runs are reproducible. A guest that crafts
 //! colliding keys only burns its own fuel: every probe, and every byte
@@ -267,6 +268,8 @@ pub fn hash(heap: *const Heap, key: Value, meter: Meter) MapError!u32 {
             break :blk std.hash.Wyhash.hash(5, text);
         },
         .map => |r| mix(6, r.offset()),
+        .closure => |r| mix(7, r.offset()),
+        .cell => |r| mix(8, r.offset()),
     };
     const h: u32 = @truncate(h64 ^ (h64 >> 32));
     return if (h == deleted) deleted - 1 else h;

@@ -92,15 +92,14 @@ test "module rejects malformed bytes" {
     defer t.allocator.free(good);
 
     // Offsets in `sample`'s encoding: header 28, the import 3 + 6 ("host.f"),
-    // the function 12, so the function's reserved u16 sits at 47 and the
-    // constants start at 49. The import's name length is at 30. The five
-    // constants end at 129, where the string "hé" (4 + 3 bytes) starts.
+    // the function 12, so the constants start at 49. The import's name
+    // length is at 30. The five constants end at 129, where the string "hé"
+    // (4 + 3 bytes) starts.
     const TestCase = struct { name: []const u8, at: usize, byte: u8, expected: ModuleError };
     const cases = [_]TestCase{
         .{ .name = "bad magic", .at = 0, .byte = 'X', .expected = ModuleError.BadMagic },
         .{ .name = "newer version", .at = 4, .byte = 2, .expected = ModuleError.UnsupportedVersion },
         .{ .name = "header reserved", .at = 6, .byte = 1, .expected = ModuleError.ReservedNotZero },
-        .{ .name = "function reserved", .at = 47, .byte = 1, .expected = ModuleError.ReservedNotZero },
         .{ .name = "constant tag no Value has", .at = 49, .byte = 99, .expected = ModuleError.InvalidConstant },
         .{ .name = "constant reserved byte", .at = 50, .byte = 1, .expected = ModuleError.InvalidConstant },
         .{ .name = "name longer than the module", .at = 30, .byte = 255, .expected = ModuleError.Truncated },
@@ -143,10 +142,30 @@ test "module with huge counts fails before allocating" {
     try t.expectError(ModuleError.Truncated, module.parse(t.failing_allocator, &bytes));
 }
 
-test "module can't carry an array constant" {
-    try t.expectError(module.EncodeError.InvalidConstant, module.encode(t.allocator, .{
-        .constants = &.{.{ .array = @import("./heap.zig").Ref.toRef(8) }},
-    }));
+test "module can't carry a heap ref as a constant" {
+    const ref = @import("./heap.zig").Ref.toRef(8);
+    for ([_]Value{ .{ .array = ref }, .{ .string = ref }, .{ .map = ref }, .{ .closure = ref }, .{ .cell = ref } }) |c| {
+        try t.expectError(module.EncodeError.InvalidConstant, module.encode(t.allocator, .{ .constants = &.{c} }));
+    }
+}
+
+test "module carries a function's capture count" {
+    // A lone function sits right after the 28-byte header: entry_ip u32,
+    // arity, return_count, locals_count u16, max_operands u16, then the
+    // capture count at 38.
+    const program: Program = .{
+        .code = &.{ret},
+        .functions = &.{.{ .entry_ip = 0, .arity = 1, .return_count = 0, .locals_count = 1, .max_operands = 0, .capture_count = 300 }},
+    };
+    const bytes = try module.encode(t.allocator, program);
+    defer t.allocator.free(bytes);
+    try t.expectEqual(300, std.mem.readInt(u16, bytes[38..40], .little));
+
+    bytes[38] = 7;
+    bytes[39] = 0;
+    var m = try module.parse(t.allocator, bytes);
+    defer m.deinit(t.allocator);
+    try t.expectEqual(7, m.program().functions[0].capture_count);
 }
 
 test "module with a 255-byte import name, the longest allowed" {

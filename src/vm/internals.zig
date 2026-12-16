@@ -5,6 +5,7 @@ const gc = @import("./gc.zig");
 const builtins = @import("./builtins.zig");
 const string = @import("./string.zig");
 const map = @import("./map.zig");
+const closure = @import("./closure.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
@@ -53,6 +54,21 @@ const Opcode = enum(u8) {
     map_has = 0x25,
     /// `[m, k]` -> whether k was there. Removes it.
     map_delete = 0x26,
+    /// `[c1..cn]` -> a closure of function imm capturing c1..cn, where n is
+    /// the function's `capture_count`.
+    make_closure = 0x27,
+    /// `[closure, a1..an]` -> the closure's results, n = imm. Calls its
+    /// function with the closure as local 0 and the arguments after it,
+    /// so the function's arity is n + 1.
+    call_closure = 0x28,
+    /// Pushes capture imm of the closure in local 0.
+    load_capture = 0x29,
+    /// `[v]` -> a new cell holding v.
+    cell_new = 0x2a,
+    /// `[cell]` -> its value.
+    cell_get = 0x2b,
+    /// `[cell, v]` -> nothing. Stores v in the cell.
+    cell_set = 0x2c,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -254,6 +270,7 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
     for (program.functions) |f| {
         if (f.entry_ip >= program.code.len) return LoadError.InvalidFunction;
         if (f.arity > f.locals_count) return LoadError.InvalidFunction;
+        if (f.capture_count > 0 and f.arity == 0) return LoadError.InvalidFunction;
     }
     for (program.constants) |value| {
         if (!isScalar(value)) return LoadError.InvalidConstant;
@@ -302,6 +319,9 @@ pub const FnProto = struct {
     max_operands: u16,
     /// Values `ret` hands back to the caller (fixed per function).
     return_count: u8,
+    /// Values `make_closure` captures for this function. A function that
+    /// captures takes its closure as local 0, so it needs arity >= 1.
+    capture_count: u16 = 0,
 };
 
 /// Minimalistic implementation open to more fields in the future.
@@ -559,6 +579,11 @@ pub const VmTrapError = error{
     IllegalFunction,
     /// Constant or string index out of range, or the constant isn't a scalar.
     IllegalConstant,
+    /// `load_capture` with an index past the closure's captures.
+    IllegalCapture,
+    /// `call_closure` with an argument count that isn't the closure
+    /// function's arity minus 1 (for the closure itself).
+    ArityMismatch,
     /// Local index outside the current frame's locals.
     IllegalLocal,
     IllegalFrameState,
@@ -605,10 +630,10 @@ pub const RunError = error{
 
 /// Values that carry no heap ref, the only kind a constant can be: a
 /// program outlives every heap.
-fn isScalar(value: Value) bool {
+pub fn isScalar(value: Value) bool {
     return switch (value) {
         .nil, .integer, .float, .boolean => true,
-        .array, .string, .map => false,
+        .array, .string, .map, .closure, .cell => false,
     };
 }
 
@@ -1244,6 +1269,8 @@ pub const Vm = struct {
             .array => |ref| _ = array.len(&vm.heap, ref) catch return error.IllegalRef,
             .string => |ref| _ = string.len(&vm.heap, ref) catch return error.IllegalRef,
             .map => |ref| _ = map.len(&vm.heap, ref) catch return error.IllegalRef,
+            .closure => |ref| _ = closure.functionOf(&vm.heap, ref) catch return error.IllegalRef,
+            .cell => |ref| _ = closure.cellGet(&vm.heap, ref) catch return error.IllegalRef,
             .nil, .integer, .float, .boolean => {},
         }
     }
@@ -1338,6 +1365,108 @@ pub const Vm = struct {
         @memcpy(out[a_bytes..], try string.bytesAfterAlloc(&vm.heap, b, b_bytes, ref));
         try ops.push(.{ .string = ref });
         vm.sp = frame.operand_base + ops.sp;
+    }
+
+    // --- closures and cells ---
+
+    /// Pops the function's capture_count values and pushes a closure of
+    /// them. Costs a fuel per value captured.
+    fn handleMakeClosure(vm: *Vm, index: u24) VmTrapError!void {
+        if (index >= vm.program.functions.len) return VmTrapError.IllegalFunction;
+        const n = vm.program.functions[index].capture_count;
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        if (ops.sp < n) return VmTrapError.StackUnderflow;
+        try vm.chargeWork(n);
+        // The captures stay below vm.sp, and rooted, until the closure has
+        // its copies of them.
+        const captures = ops.storage[ops.sp - n .. ops.sp];
+        try vm.stressCollect();
+        const ref = closure.new(&vm.heap, index, captures) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try closure.new(&vm.heap, index, captures);
+        };
+        ops.sp -= n;
+        try ops.push(.{ .closure = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// `[closure, a1..an]`: calls the closure's function with the closure
+    /// as local 0, where it stays (a GC root) while the function runs.
+    fn handleCallClosure(vm: *Vm, argc: u24) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        const ops = try vm.frameOperands(frame);
+        if (ops.sp < @as(usize, argc) + 1) return VmTrapError.StackUnderflow;
+        const ref = switch (ops.storage[ops.sp - argc - 1]) {
+            .closure => |r| r,
+            else => return VmTrapError.TypeMismatch,
+        };
+        const index = try closure.functionOf(&vm.heap, ref);
+        if (index >= vm.program.functions.len) return VmTrapError.IllegalFunction;
+        const callee = vm.program.functions[index];
+        if (@as(usize, callee.arity) != @as(usize, argc) + 1) return VmTrapError.ArityMismatch;
+
+        try vm.pushFrame(
+            callee.locals_count,
+            callee.max_operands,
+            callee.arity,
+            callee.return_count,
+            vm.ip, // already points past the call
+        );
+        vm.ip = callee.entry_ip;
+    }
+
+    /// Pushes capture `index` of the closure in local 0.
+    fn handleLoadCapture(vm: *Vm, index: u24) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        // A frame without locals has no local 0 (and no closure).
+        if (frame.base >= frame.operand_base) return VmTrapError.IllegalCapture;
+        const ref = switch (vm.stack[frame.base]) {
+            .closure => |r| r,
+            else => return VmTrapError.TypeMismatch,
+        };
+        const value = try closure.capture(&vm.heap, ref, index) orelse return VmTrapError.IllegalCapture;
+        try ops.push(value);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleCellNew(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const value = try ops.pop();
+        // Popped, but still below vm.sp: rooted while the cell is allocated.
+        try vm.stressCollect();
+        const ref = closure.newCell(&vm.heap, value) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try closure.newCell(&vm.heap, value);
+        };
+        try ops.push(.{ .cell = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleCellGet(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const ref = try popCell(&ops);
+        try ops.push(try closure.cellGet(&vm.heap, ref));
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn handleCellSet(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const value = try ops.pop();
+        const ref = try popCell(&ops);
+        try closure.cellSet(&vm.heap, ref, value);
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn popCell(ops: *OperandStack) VmTrapError!Ref {
+        return switch (try ops.pop()) {
+            .cell => |ref| ref,
+            else => VmTrapError.TypeMismatch,
+        };
     }
 
     // --- maps ---
@@ -1568,6 +1697,12 @@ pub const Vm = struct {
             .map_set => return try vm.handleMapSet(),
             .map_has => return try vm.handleMapHas(),
             .map_delete => return try vm.handleMapDelete(),
+            .make_closure => return try vm.handleMakeClosure(instr.unsig.imm),
+            .call_closure => return try vm.handleCallClosure(instr.unsig.imm),
+            .load_capture => return try vm.handleLoadCapture(instr.unsig.imm),
+            .cell_new => return try vm.handleCellNew(),
+            .cell_get => return try vm.handleCellGet(),
+            .cell_set => return try vm.handleCellSet(),
             .array_get => return try vm.handleArrayGet(),
             .array_set => return try vm.handleArraySet(),
             .array_push => return try vm.handleArrayPush(),

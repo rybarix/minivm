@@ -549,3 +549,60 @@ test("maps nest as keys and values, and the remaining collisions throw", async (
   await assert.rejects(vm2.run(), /collide in JavaScript/);
   vm2.dispose();
 });
+
+test("closures: a counter in a cell, and closures stay inside the guest", async () => {
+  // c = closure(counter, [cell(0)]), return c(), c()
+  // counter(self): v = cell.get() + 1, cell.set(v), return v
+  const vm = minivm.createVm();
+  vm.load(encodeModule({
+    code: [
+      ins("push_const", 0), ins("cell_new"), ins("make_closure", 1), ins("store_local", 0),
+      ins("load_local", 0), ins("call_closure", 0),
+      ins("load_local", 0), ins("call_closure", 0),
+      ins("ret"),
+      // counter, at 9
+      ins("load_capture", 0), ins("cell_get"), ins("push_const", 1), ins("add"), ins("store_local", 1),
+      ins("load_capture", 0), ins("load_local", 1), ins("cell_set"),
+      ins("load_local", 1), ins("ret"),
+    ],
+    functions: [
+      { entryIp: 0, arity: 0, returnCount: 2, locals: 1, maxOperands: 3 },
+      { entryIp: 9, arity: 1, returnCount: 1, locals: 2, maxOperands: 3, captures: 1 },
+    ],
+    constants: [0, 1],
+  }));
+  assert.deepEqual(await vm.run(), [1, 2]);
+
+  // Returning the closure itself: refused with a clear error.
+  vm.load(encodeModule({
+    code: [ins("push_const", 0), ins("cell_new"), ins("make_closure", 1), ins("ret"), ins("ret")],
+    functions: [
+      { entryIp: 0, arity: 0, returnCount: 1, locals: 0, maxOperands: 2 },
+      { entryIp: 4, arity: 1, returnCount: 0, locals: 1, maxOperands: 0, captures: 1 },
+    ],
+    constants: [0],
+  }));
+  await assert.rejects(vm.run(), (e) => e instanceof TypeError && /closure can't leave/.test(e.message));
+
+  // Passing a cell to a host function: the host never sees it, and the run
+  // ends with HostError.
+  let called = false;
+  vm.setHost({ "app.take": () => { called = true; } });
+  vm.load(encodeModule({
+    code: [ins("push_const", 0), ins("cell_new"), ins("call_import", 0), ins("ret")],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 0, locals: 0, maxOperands: 1 }],
+    constants: [0],
+    imports: [{ name: "app.take", arity: 1, returnCount: 0 }],
+  }));
+  await assert.rejects(vm.run(), (e) => {
+    assert.ok(e instanceof MiniVmTrap);
+    assert.equal(e.trap, "HostError");
+    assert.ok(e.cause instanceof TypeError);
+    return true;
+  });
+  assert.equal(called, false);
+
+  // Fields that don't fit the format throw instead of wrapping.
+  assert.throws(() => encodeModule({ functions: [{ entryIp: 0, arity: 1, returnCount: 0, maxOperands: 0, captures: 70000 }] }), RangeError);
+  vm.dispose();
+});

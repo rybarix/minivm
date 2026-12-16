@@ -18,12 +18,15 @@
 // surrogate becomes U+FFFD). Guest maps come out as Maps, and Maps and plain
 // objects (string keys, except `{ float: x }`) go in as maps. Keys that are
 // distinct on one side but not the other (guest 1 and 1.0 are both JS 1, JS
-// 1 and 1n are both guest 1) throw a TypeError instead of losing an entry. Arrays, strings and maps are copied
-// in and out. Guest integers come back as numbers, or as BigInts beyond 2^53.
+// 1 and 1n are both guest 1) throw a TypeError instead of losing an entry.
+// Arrays, strings and maps are copied in and out. Guest integers come back
+// as numbers, or as BigInts beyond 2^53. Guest closures and cells can't
+// leave the VM yet: as a result, or as an argument to a host function (which
+// ends the run with a HostError trap), they throw a TypeError.
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
-const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5, map: 6 };
+const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5, map: 6, closure: 7, cell: 8 };
 const STATES = ["ready", "running", "suspended", "finished", "trapped"];
 const HOST_RETURNED = 0;
 const HOST_SUSPENDED = 1;
@@ -48,6 +51,7 @@ export const opcodes = {
   len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
   array_pop: 0x1c, dup: 0x1d, drop: 0x1e, concat: 0x1f, call_import: 0x20, push_string: 0x21,
   map_new: 0x22, map_get: 0x23, map_set: 0x24, map_has: 0x25, map_delete: 0x26,
+  make_closure: 0x27, call_closure: 0x28, load_capture: 0x29, cell_new: 0x2a, cell_get: 0x2b, cell_set: 0x2c,
 };
 
 /** Fuel as a u64 BigInt. Infinity means no limit. */
@@ -86,7 +90,7 @@ export class MiniVmError extends Error {
 }
 
 /** Writes a module in minivm's binary format (src/vm/module.zig).
- * functions: { entryIp, arity, returnCount, locals, maxOperands }
+ * functions: { entryIp, arity, returnCount, locals, maxOperands, captures }
  * imports:   { name, arity, returnCount }, name like "app.fetch"
  * constants: null, booleans, integers, floats
  * strings:   JS strings, for push_string
@@ -103,9 +107,14 @@ export function encodeModule({ code = [], functions = [], constants = [], import
   const bytes = new Uint8Array(len);
   const dv = new DataView(bytes.buffer);
   let at = 0;
-  const u8 = (v) => { dv.setUint8(at, v); at += 1; };
-  const u16 = (v) => { dv.setUint16(at, v, true); at += 2; };
-  const u32 = (v) => { dv.setUint32(at, v, true); at += 4; };
+  // Out-of-range fields throw instead of wrapping into a different module.
+  const fits = (v, max) => {
+    if (!Number.isInteger(v) || v < 0 || v > max) throw new RangeError(`${v} doesn't fit 0..${max}`);
+    return v;
+  };
+  const u8 = (v) => { dv.setUint8(at, fits(v, 0xff)); at += 1; };
+  const u16 = (v) => { dv.setUint16(at, fits(v, 0xffff), true); at += 2; };
+  const u32 = (v) => { dv.setUint32(at, fits(v, 0xffffffff), true); at += 4; };
 
   bytes.set([0x4d, 0x56, 0x4d, 0x00]); // "MVM\0"
   at = 4;
@@ -122,7 +131,7 @@ export function encodeModule({ code = [], functions = [], constants = [], import
     at += names[k].length;
   });
   for (const f of functions) {
-    u32(f.entryIp); u8(f.arity); u8(f.returnCount); u16(f.locals ?? f.arity); u16(f.maxOperands); u16(0);
+    u32(f.entryIp); u8(f.arity); u8(f.returnCount); u16(f.locals ?? f.arity); u16(f.maxOperands); u16(f.captures ?? 0);
   }
   for (const c of constants) {
     const { tag, bits } = scalarBits(c);
@@ -589,6 +598,11 @@ class MiniVm {
         }
         return out;
       }
+      case TAG.closure:
+      case TAG.cell:
+        // Calling guest closures from JS comes later. Until then they stay
+        // inside the guest, rather than coming out as something unusable.
+        throw new TypeError(`a guest ${tag === TAG.closure ? "closure" : "cell"} can't leave the VM yet`);
       case TAG.string: {
         this.check(this.x.minivm_string_bytes(this.ptr, Number(bits), this.tmp, this.tmp + 4));
         const dv2 = this.rt.dv();

@@ -47,6 +47,8 @@ enum {
   OP_ADD = 0x02, OP_RET = 0x0d, OP_PUSH_CONST = 0x0e, OP_LOAD_LOCAL = 0x0f,
   OP_STORE_LOCAL = 0x10, OP_ARRAY_NEW = 0x17, OP_ARRAY_GET = 0x19,
   OP_ARRAY_PUSH = 0x1b, OP_DUP = 0x1d, OP_CALL_HOST = 0x20,
+  OP_MAKE_CLOSURE = 0x27, OP_CALL_CLOSURE = 0x28, OP_LOAD_CAPTURE = 0x29,
+  OP_CELL_NEW = 0x2a,
 };
 #define ins(op, imm) ((uint32_t)(op) | ((uint32_t)(imm) << 8))
 
@@ -78,7 +80,7 @@ static Buf fetch_module(const char *fetch_name) {
   put_u32(&b, 0); /* strings */
   put_import(&b, fetch_name, 1, 1);
   put_import(&b, "app.add", 2, 1);
-  /* entry_ip, arity, return_count, locals_count, max_operands, reserved */
+  /* entry_ip, arity, return_count, locals_count, max_operands, capture_count */
   put_u32(&b, 0), put_u8(&b, 0), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 3), put_u16(&b, 0);
   for (int i = 0; i < 3; i++) {
     put_u8(&b, MINIVM_INTEGER);
@@ -104,6 +106,34 @@ static Buf identity_module(void) {
   put_u32(&b, 0), put_u8(&b, 1), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 1), put_u16(&b, 0);
   put_u32(&b, ins(OP_LOAD_LOCAL, 0));
   put_u32(&b, ins(OP_RET, 0));
+  return b;
+}
+
+/* fn 0: f = closure(g, [cell(0)]), return f, f()
+ * fn 1, g(self): return capture 0, the cell */
+static Buf closure_module(void) {
+  static const uint32_t code[] = {
+      ins(OP_PUSH_CONST, 0), ins(OP_CELL_NEW, 0), ins(OP_MAKE_CLOSURE, 1),
+      ins(OP_DUP, 0), ins(OP_CALL_CLOSURE, 0), ins(OP_RET, 0),
+      ins(OP_LOAD_CAPTURE, 0), ins(OP_RET, 0), /* g, at 6 */
+  };
+  const uint32_t ncode = sizeof code / sizeof code[0];
+  Buf b = {.len = 0};
+  memcpy(b.bytes, "MVM\0", 4);
+  b.len = 4;
+  put_u16(&b, 1); /* version */
+  put_u16(&b, 0);
+  put_u32(&b, 0); /* imports */
+  put_u32(&b, 2); /* functions */
+  put_u32(&b, 1); /* constants */
+  put_u32(&b, ncode);
+  put_u32(&b, 0); /* strings */
+  put_u32(&b, 0), put_u8(&b, 0), put_u8(&b, 2), put_u16(&b, 0), put_u16(&b, 2), put_u16(&b, 0);
+  put_u32(&b, 6), put_u8(&b, 1), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 1), put_u16(&b, 1);
+  put_u8(&b, MINIVM_INTEGER);
+  for (int j = 0; j < 7; j++) put_u8(&b, 0);
+  put_u64(&b, 0);
+  for (uint32_t i = 0; i < ncode; i++) put_u32(&b, code[i]);
   return b;
 }
 
@@ -364,6 +394,23 @@ int main(void) {
   MiniVmValue not_a_map;
   CHECK(minivm_array_new(vm, 0, &not_a_map) == 0);
   CHECK(strcmp(minivm_error_name(minivm_map_len(vm, (uint32_t)not_a_map.as.raw, &n)), "IllegalRef") == 0);
+  minivm_reset(vm);
+
+  /* Closures and cells reach the host as opaque handles, usable as map keys
+   * (by identity). */
+  Buf closures = closure_module();
+  CHECK(minivm_load(vm, closures.bytes, closures.len) == 0);
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_FINISHED);
+  MiniVmValue fn, cell;
+  CHECK(minivm_result(vm, 0, &fn) == 0 && fn.tag == MINIVM_CLOSURE);
+  CHECK(minivm_result(vm, 1, &cell) == 0 && cell.tag == MINIVM_CELL);
+  MiniVmValue handles;
+  CHECK(minivm_map_new(vm, &handles) == 0);
+  value = integer(1);
+  CHECK(minivm_map_set(vm, (uint32_t)handles.as.raw, &fn, &value) == 0);
+  CHECK(minivm_map_get(vm, (uint32_t)handles.as.raw, &fn, &got_value, &found) == 0);
+  CHECK(found == 1 && got_value.as.integer == 1);
+  CHECK(minivm_map_get(vm, (uint32_t)handles.as.raw, &cell, &got_value, &found) == 0 && found == 0);
   minivm_reset(vm);
 
   /* The smallest region the program fits in: below it the load fails, and

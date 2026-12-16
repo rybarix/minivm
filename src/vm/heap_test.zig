@@ -86,7 +86,7 @@ test "heap rejects forged headers it can detect" {
     // never loaded as an enum or bool (UB in ReleaseFast).
     const TestCase = struct { name: []const u8, len: u32, kind: u8, color: u8, reserved: u16 = 0 };
     const cases = [_]TestCase{
-        .{ .name = "unknown kind", .len = 16, .kind = 7, .color = 0 },
+        .{ .name = "unknown kind", .len = 16, .kind = 0xee, .color = 0 },
         .{ .name = "unknown color", .len = 16, .kind = 1, .color = 3 },
         .{ .name = "length not a multiple of 8", .len = 12, .kind = 1, .color = 0 },
         .{ .name = "reserved is not 0", .len = 16, .kind = 1, .color = 0, .reserved = 1 },

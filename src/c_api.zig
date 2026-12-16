@@ -164,6 +164,7 @@ const error_names = [_][:0]const u8{
     "OutOfFuel",
     "IllegalImport",
     "HostError",
+    "IllegalCapture",
 };
 
 /// Every error the API can report. The build fails if one has no code.

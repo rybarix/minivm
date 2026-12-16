@@ -25,6 +25,7 @@ const builtins = @import("./builtins.zig");
 const heap_mod = @import("./heap.zig");
 const gc = @import("./gc.zig");
 const string = @import("./string.zig");
+const closure = @import("./closure.zig");
 const Value = @import("./value.zig").Value;
 const Slot = @import("./value.zig").Slot;
 const Vm = internals.Vm;
@@ -41,7 +42,8 @@ const Ref = heap_mod.Ref;
 /// Room for one generated program. Programs borrow their slices, so these
 /// live in a struct the test keeps on its stack for the whole run.
 const ProgramBuf = struct {
-    code: [48]Instruction = undefined,
+    /// Every body, each balanced by up to a full `KindStack` of drops and a `ret`.
+    code: [max_main + 2 * max_callee + 3 * (stack_model + 1)]Instruction = undefined,
     functions: [3]internals.FnProto = undefined,
     constants: [6]Value = undefined,
     strings: [3][]const u8 = undefined,
@@ -109,15 +111,20 @@ fn count(s: Gen, lo: usize, hi: usize) usize {
     return s.range(u32, @intCast(lo), @intCast(hi));
 }
 
+/// Most operands the generator models.
+const stack_model = 12;
+
 /// What the generator believes a stack slot holds. `any` comes from
 /// locals, array elements and map values, which it doesn't track.
-const Kind = enum { int, float, boolean, nil, str, arr, map, any };
+const Kind = enum { int, float, boolean, nil, str, arr, map, closure, cell, any };
 
 /// The generator's model of the operand stack, to emit instructions that
 /// mostly find the operands they need. Mostly: a wrong guess is a trap,
 /// which is a fine outcome too.
 const KindStack = struct {
-    kinds: [12]Kind = undefined,
+    kinds: [stack_model]Kind = undefined,
+    /// For each `closure` slot, the function it calls.
+    functions: [stack_model]u8 = undefined,
     len: usize = 0,
 
     fn push(ks: *KindStack, k: Kind) void {
@@ -125,6 +132,20 @@ const KindStack = struct {
             ks.kinds[ks.len] = k;
             ks.len += 1;
         }
+    }
+
+    fn pushClosure(ks: *KindStack, function: u8) void {
+        if (ks.len < ks.kinds.len) {
+            ks.kinds[ks.len] = .closure;
+            ks.functions[ks.len] = function;
+            ks.len += 1;
+        }
+    }
+
+    /// Pushes a copy of the top slot.
+    fn dup(ks: *KindStack) void {
+        const top = ks.len - 1;
+        if (ks.kinds[top] == .closure) ks.pushClosure(ks.functions[top]) else ks.push(ks.kinds[top]);
     }
 
     fn pop(ks: *KindStack, n: usize) void {
@@ -151,6 +172,8 @@ fn kindOf(v: Value) Kind {
         .array => .arr,
         .string => .str,
         .map => .map,
+        .closure => .closure,
+        .cell => .cell,
     };
 }
 
@@ -178,11 +201,10 @@ fn builtinResult(name: []const u8) Kind {
     return .arr; // slices of arrays, keys, values
 }
 
-/// A random program, mostly well-formed: function 0 runs straight-line
-/// code whose instructions usually find operands of the right kinds, so
-/// runs go deep (allocating, growing maps, collecting) instead of trapping
-/// on the first pop. 1 in 16 instructions is anything at all, so the error
-/// paths still get their share.
+/// A random program, mostly well-formed: each function body is code whose
+/// instructions usually find operands of the right kinds, so runs go deep
+/// (allocating, growing maps, calling closures, collecting) instead of
+/// trapping on the first pop.
 fn genProgram(s: Gen, buf: *ProgramBuf, with_corrupt: bool) Program {
     // Constants first: the code needs their kinds.
     const n_consts = count(s, 1, buf.constants.len);
@@ -208,52 +230,54 @@ fn genProgram(s: Gen, buf: *ProgramBuf, with_corrupt: bool) Program {
         }
     }
 
+    // Signatures first: closures in the code need each function's
+    // captures and arity. Function 0 is the one run.
+    const n_fns = count(s, 1, buf.functions.len);
     const arity = s.range(u8, 0, 2);
-    const locals: u16 = arity + 2;
-    const return_count = s.range(u8, 0, 2);
-    const max_operands: u16 = 8;
-
-    var ks: KindStack = .{};
-    var n: usize = 0;
-    const room = buf.code.len - (max_operands + 1); // left for balancing and ret
-    const target = count(s, 1, room);
-    while (n < target) : (n += 1) {
-        if (s.range(u8, 0, 15) == 0) {
-            buf.code[n] = randomInstruction(s);
-            continue;
-        }
-        buf.code[n] = genInstruction(s, &ks, buf.constants[0..n_consts], n_strings, buf.imports[0..n_imports], locals, n);
-    }
-    // Leave exactly return_count operands, then return.
-    while (ks.len > return_count and n < buf.code.len - 1) : (n += 1) {
-        buf.code[n] = op(.drop, 0);
-        ks.pop(1);
-    }
-    while (ks.len < return_count and n < buf.code.len - 1) : (n += 1) {
-        buf.code[n] = op(.push_const, 0);
-        ks.push(.any);
-    }
-    buf.code[n] = op(.ret, 0);
-    n += 1;
-
     buf.functions[0] = .{
         .entry_ip = 0,
         .arity = arity,
-        .return_count = return_count,
-        .locals_count = locals,
-        .max_operands = max_operands,
+        .return_count = s.range(u8, 0, 2),
+        .locals_count = arity + 2,
+        .max_operands = 8,
     };
-    // Other functions start anywhere in the same code, for `call`.
-    const n_fns = count(s, 1, buf.functions.len);
+    // Those that capture take their closure as local 0.
     for (buf.functions[1..n_fns]) |*f| {
-        const a = s.range(u8, 0, 2);
+        const captures = s.range(u16, 0, 2);
+        const a = s.range(u8, @intFromBool(captures > 0), 2);
         f.* = .{
-            .entry_ip = s.range(u32, 0, @intCast(n - 1)),
+            .entry_ip = 0,
             .arity = a,
             .return_count = s.range(u8, 0, 2),
             .locals_count = a + s.range(u16, 0, 2),
-            .max_operands = s.range(u16, 0, 8),
+            .max_operands = 8,
+            .capture_count = captures,
         };
+    }
+
+    var ctx: Ctx = .{
+        .constants = buf.constants[0..n_consts],
+        .n_strings = n_strings,
+        .imports = buf.imports[0..n_imports],
+        .functions = buf.functions[0..n_fns],
+        .locals = buf.functions[0].locals_count,
+        .captures = 0,
+    };
+    var n: usize = 0;
+    genBody(s, buf, &n, buf.functions[0].return_count, ctx, max_main);
+    // The others mostly get a body of their own after it, where
+    // `load_capture` finds their closure. The rest start anywhere in the
+    // code, with a random operand limit.
+    for (buf.functions[1..n_fns]) |*f| {
+        if (s.range(u8, 0, 3) == 0) {
+            f.entry_ip = s.range(u32, 0, @intCast(n - 1));
+            f.max_operands = s.range(u16, 0, 8);
+        } else {
+            f.entry_ip = @intCast(n);
+            ctx.locals = f.locals_count;
+            ctx.captures = f.capture_count;
+            genBody(s, buf, &n, f.return_count, ctx, max_callee);
+        }
     }
 
     buf.program = .{
@@ -266,46 +290,82 @@ fn genProgram(s: Gen, buf: *ProgramBuf, with_corrupt: bool) Program {
     return buf.program;
 }
 
+/// Most instructions in function 0's body and in another function's, before
+/// balancing the stack (up to `KindStack` capacity drops) and `ret`.
+const max_main = 40;
+const max_callee = 12;
+
+/// What `genInstruction` may refer to, and the function it's writing.
+const Ctx = struct {
+    constants: []const Value,
+    n_strings: usize,
+    imports: []const internals.Import,
+    functions: []const internals.FnProto,
+    locals: u16,
+    captures: u16,
+};
+
+/// A function body at `n`: straight-line code whose instructions usually
+/// find operands of the right kinds (1 in 16 is anything at all, so the
+/// error paths still get their share), then exactly `return_count`
+/// operands and `ret`.
+fn genBody(s: Gen, buf: *ProgramBuf, n: *usize, return_count: u8, ctx: Ctx, max_len: usize) void {
+    var ks: KindStack = .{};
+    const start = n.*;
+    const end = start + count(s, 1, max_len);
+    while (n.* < end) : (n.* += 1) {
+        buf.code[n.*] = if (s.range(u8, 0, 15) == 0)
+            randomInstruction(s)
+        else
+            genInstruction(s, &ks, &ctx, n.* - start);
+    }
+    while (ks.len > return_count) : (n.* += 1) {
+        buf.code[n.*] = op(.drop, 0);
+        ks.pop(1);
+    }
+    while (ks.len < return_count) : (n.* += 1) {
+        buf.code[n.*] = op(.push_const, 0);
+        ks.push(.any);
+    }
+    buf.code[n.*] = op(.ret, 0);
+    n.* += 1;
+}
+
 fn op(o: Opcode, imm: u24) Instruction {
     return .{ .raw = @as(u32, @backingInt(o)) | (@as(u32, imm) << 8) };
 }
 
-/// Any opcode up to one past the last, with a small or arbitrary operand.
+/// Any opcode up to one past the last (0x2c), with a small or arbitrary
+/// operand.
 fn randomInstruction(s: Gen) Instruction {
     const imm: u24 = if (s.range(u8, 0, 7) == 0)
         s.value(u24)
     else
         @bitCast(@as(i24, s.range(i8, -6, 8)));
-    return .{ .raw = @as(u32, s.range(u8, 0, 0x27)) | (@as(u32, imm) << 8) };
+    return .{ .raw = @as(u32, s.range(u8, 0, 0x2d)) | (@as(u32, imm) << 8) };
 }
 
 /// One instruction that fits the modelled stack, chosen among those whose
-/// operands are there. Updates the model.
-fn genInstruction(
-    s: Gen,
-    ks: *KindStack,
-    constants: []const Value,
-    n_strings: usize,
-    imports: []const internals.Import,
-    locals: u16,
-    at: usize,
-) Instruction {
+/// operands are there. Updates the model. `at` is the offset in the body,
+/// so loops stay inside it.
+fn genInstruction(s: Gen, ks: *KindStack, ctx: *const Ctx, at: usize) Instruction {
     // A few tries for an instruction whose needs are met, then a push.
     for (0..8) |_| {
-        switch (s.range(u8, 0, 21)) {
+        // Two numbers past the last case, for the loop below.
+        switch (s.range(u8, 0, 27)) {
             // Values in.
             0, 1 => {
-                const i = s.index(constants.len);
-                ks.push(kindOf(constants[i]));
+                const i = s.index(ctx.constants.len);
+                ks.push(kindOf(ctx.constants[i]));
                 return op(.push_const, @intCast(i));
             },
             2 => {
                 ks.push(.str);
-                return op(.push_string, @intCast(s.index(n_strings)));
+                return op(.push_string, @intCast(s.index(ctx.n_strings)));
             },
-            3 => {
+            3 => if (ctx.locals > 0) {
                 ks.push(.any);
-                return op(.load_local, @intCast(s.index(locals)));
+                return op(.load_local, @intCast(s.index(ctx.locals)));
             },
             4 => {
                 ks.push(.arr);
@@ -316,12 +376,12 @@ fn genInstruction(
                 return op(.map_new, 0);
             },
             // Values out and around.
-            6 => if (ks.has(&.{.any})) {
+            6 => if (ctx.locals > 0 and ks.has(&.{.any})) {
                 ks.pop(1);
-                return op(.store_local, @intCast(s.index(locals)));
+                return op(.store_local, @intCast(s.index(ctx.locals)));
             },
             7 => if (ks.has(&.{.any})) {
-                ks.push(ks.kinds[ks.len - 1]);
+                ks.dup();
                 return op(.dup, 0);
             },
             8 => if (ks.has(&.{.any})) {
@@ -383,9 +443,9 @@ fn genInstruction(
                 return op(([_]Opcode{ .map_get, .map_has, .map_delete })[which], 0);
             },
             // Builtins and the corrupter.
-            20 => if (imports.len > 0) {
-                const i = s.index(imports.len);
-                const name = imports[i].name;
+            20 => if (ctx.imports.len > 0) {
+                const i = s.index(ctx.imports.len);
+                const name = ctx.imports[i].name;
                 const args = if (std.mem.eql(u8, name, corrupt_name)) &[_]Kind{} else builtinArgs(name);
                 if (ks.has(args)) {
                     ks.pop(args.len);
@@ -393,13 +453,52 @@ fn genInstruction(
                     return op(.call_import, @intCast(i));
                 }
             },
+            // Closures: as many captures as the function asks for, and
+            // called with as many arguments as it takes after itself.
+            21 => {
+                const f = s.index(ctx.functions.len);
+                const captures = ctx.functions[f].capture_count;
+                if (ks.len >= captures) {
+                    ks.pop(captures);
+                    ks.pushClosure(@intCast(f));
+                    return op(.make_closure, @intCast(f));
+                }
+            },
+            22 => for (0..3) |argc| {
+                if (ks.len <= argc) break;
+                const slot = ks.len - 1 - argc;
+                if (ks.kinds[slot] != .closure) continue;
+                const callee = ctx.functions[ks.functions[slot]];
+                if (callee.arity != argc + 1) continue;
+                ks.pop(argc + 1);
+                for (0..callee.return_count) |_| ks.push(.any);
+                return op(.call_closure, @intCast(argc));
+            },
+            23 => if (ctx.captures > 0) {
+                ks.push(.any);
+                return op(.load_capture, s.range(u24, 0, ctx.captures - 1));
+            },
+            // Cells.
+            24 => if (ks.has(&.{.any})) {
+                ks.pop(1);
+                ks.push(.cell);
+                return op(.cell_new, 0);
+            },
+            25 => if (ks.has(&.{ .cell, .any })) {
+                ks.pop(2);
+                return op(.cell_set, 0);
+            } else if (ks.has(&.{.cell})) {
+                ks.pop(1);
+                ks.push(.any);
+                return op(.cell_get, 0);
+            },
             // A short loop back: the model is wrong afterwards, which is fine.
             else => if (at > 0 and s.range(u8, 0, 3) == 0) {
                 return op(.goto, @bitCast(@as(i24, -@as(i24, @intCast(@min(at, 6))))));
             },
         }
     }
-    ks.push(kindOf(constants[0]));
+    ks.push(kindOf(ctx.constants[0]));
     return op(.push_const, 0);
 }
 
@@ -547,14 +646,22 @@ fn expectSameOutcome(vms: *[2]FuzzVm, outcomes: [2]Outcome) !void {
     }
 }
 
-/// Same scalar, same string text, or both arrays or maps of the same size.
-/// (Refs differ between the runs: the heaps were collected differently.)
+/// Same scalar, same string text, arrays or maps of the same size, closures
+/// of the same function, cells holding the same value. (Refs differ between
+/// the runs: the heaps were collected differently.)
 fn expectSameValue(va: *Vm, a: Value, vb: *Vm, b: Value) !void {
     try t.expectEqual(std.meta.activeTag(a), std.meta.activeTag(b));
     switch (a) {
         .string => |r| try t.expectEqualStrings(try va.stringBytes(r), try vb.stringBytes(b.string)),
         .array => |r| try t.expectEqual(try va.arrayLen(r), try vb.arrayLen(b.array)),
         .map => |r| try t.expectEqual(try va.mapLen(r), try vb.mapLen(b.map)),
+        .closure => |r| try t.expectEqual(try closure.functionOf(&va.heap, r), try closure.functionOf(&vb.heap, b.closure)),
+        // A cell may hold itself (or a cycle of cells), so only one level.
+        .cell => |r| {
+            const x = try closure.cellGet(&va.heap, r);
+            const y = try closure.cellGet(&vb.heap, b.cell);
+            try t.expectEqual(std.meta.activeTag(x), std.meta.activeTag(y));
+        },
         .float => |f| try t.expect(f == b.float or (std.math.isNan(f) and std.math.isNan(b.float))),
         else => try t.expect(a.equal(b)),
     }

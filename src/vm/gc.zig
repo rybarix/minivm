@@ -19,6 +19,7 @@ const heap_mod = @import("./heap.zig");
 const value_mod = @import("./value.zig");
 const array = @import("./array.zig");
 const map = @import("./map.zig");
+const closure = @import("./closure.zig");
 
 const Heap = heap_mod.Heap;
 const Header = heap_mod.Header;
@@ -97,7 +98,7 @@ fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
 
 fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
     switch (value) {
-        .array, .string, .map => |ref| try shade(heap, wl, ref),
+        .array, .string, .map, .closure, .cell => |ref| try shade(heap, wl, ref),
         .nil, .integer, .float, .boolean => {},
     }
 }
@@ -131,6 +132,19 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
             for (refs) |r| {
                 if (r) |storage_ref| try shade(heap, wl, storage_ref);
             }
+        },
+        // A closure points to whatever it captured, a cell to its value.
+        .closure => {
+            const slots = closure.capturesOf(heap, ref) catch return GcError.IllegalRef;
+            for (slots) |slot| {
+                const value = slot.decode() catch return GcError.IllegalRef;
+                try shadeValue(heap, wl, value);
+            }
+        },
+        .cell => {
+            const slot = closure.cellSlot(heap, ref) catch return GcError.IllegalRef;
+            const value = slot.decode() catch return GcError.IllegalRef;
+            try shadeValue(heap, wl, value);
         },
         // Bytes and u32s only: nothing to trace.
         .string, .table => {},

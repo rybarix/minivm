@@ -11,6 +11,8 @@ pub const ValueTag = enum(u8) {
     array,
     string,
     map,
+    closure,
+    cell,
 };
 
 pub const Value = union(ValueTag) {
@@ -23,6 +25,10 @@ pub const Value = union(ValueTag) {
     string: Ref,
     /// Keys to values, in insertion order (map.zig).
     map: Ref,
+    /// A function plus the values it captured (closure.zig).
+    closure: Ref,
+    /// A box holding one value, for variables closures share (closure.zig).
+    cell: Ref,
 
     pub fn nilValue() Value {
         return .{ .nil = {} };
@@ -58,6 +64,14 @@ pub const Value = union(ValueTag) {
                 .map => |b| a.eql(b),
                 else => false,
             },
+            .closure => |a| switch (rhs) {
+                .closure => |b| a.eql(b),
+                else => false,
+            },
+            .cell => |a| switch (rhs) {
+                .cell => |b| a.eql(b),
+                else => false,
+            },
         };
     }
 };
@@ -76,7 +90,7 @@ pub const SlotError = error{
 pub const Slot = extern struct {
     /// Non-exhaustive: any byte is a valid Tag; unknown ones are rejected
     /// in `decode`.
-    pub const Tag = enum(u8) { nil, integer, float, boolean, array, string, map, _ };
+    pub const Tag = enum(u8) { nil, integer, float, boolean, array, string, map, closure, cell, _ };
 
     tag: Tag,
     _reserved: [7]u8 = @splat(0),
@@ -100,6 +114,8 @@ pub const Slot = extern struct {
             .array => |r| .{ .tag = .array, .as = .{ .raw = r.offset() } },
             .string => |r| .{ .tag = .string, .as = .{ .raw = r.offset() } },
             .map => |r| .{ .tag = .map, .as = .{ .raw = r.offset() } },
+            .closure => |r| .{ .tag = .closure, .as = .{ .raw = r.offset() } },
+            .cell => |r| .{ .tag = .cell, .as = .{ .raw = r.offset() } },
         };
     }
 
@@ -119,6 +135,10 @@ pub const Slot = extern struct {
             .string => .{ .string = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
             .map => .{ .map = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
+                return SlotError.IllegalRef) },
+            .closure => .{ .closure = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
+                return SlotError.IllegalRef) },
+            .cell => .{ .cell = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
             _ => SlotError.IllegalRef,
         };

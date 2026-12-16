@@ -24,4 +24,6 @@ test {
     _ = @import("map.zig");
     _ = @import("map_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("closure.zig");
+    _ = @import("closure_test.zig");
 }

@@ -15,7 +15,7 @@
 //!   imports,   3 bytes each:  arity u8, return_count u8, name_len u8,
 //!                             then name_len bytes of name (see Import.name)
 //!   functions, 12 bytes each: entry_ip u32, arity u8, return_count u8,
-//!                             locals_count u16, max_operands u16, reserved u16 (0)
+//!                             locals_count u16, max_operands u16, capture_count u16
 //!   constants, 16 bytes each: a Slot (value.zig): tag u8, 7 zero bytes, payload u64
 //!   strings,   4 bytes each:  byte_len u32, then byte_len bytes of UTF-8
 //!   code,      4 bytes each:  one instruction
@@ -179,8 +179,8 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) ModuleError!Module
             .return_count = try r.int(u8),
             .locals_count = try r.int(u16),
             .max_operands = try r.int(u16),
+            .capture_count = try r.int(u16),
         };
-        if (try r.int(u16) != 0) return ModuleError.ReservedNotZero;
     }
     for (constants) |*c| {
         const b = try r.take(constant_len);
@@ -217,7 +217,7 @@ pub const EncodeError = error{
     /// A count doesn't fit the header's u32, or an import name is longer
     /// than `max_import_name`.
     TooLarge,
-    /// Constants must be scalars (an array ref means nothing outside a run).
+    /// Constants must be scalars (a heap ref means nothing outside a run).
     InvalidConstant,
     OutOfMemory,
 };
@@ -264,10 +264,10 @@ pub fn encode(allocator: std.mem.Allocator, program: Program) EncodeError![]u8 {
         w.int(u8, f.return_count);
         w.int(u16, f.locals_count);
         w.int(u16, f.max_operands);
-        w.int(u16, 0);
+        w.int(u16, f.capture_count);
     }
     for (program.constants) |c| {
-        if (c == .array or c == .string) return EncodeError.InvalidConstant;
+        if (!internals.isScalar(c)) return EncodeError.InvalidConstant;
         const slot = Slot.encode(c);
         w.int(u8, @backingInt(slot.tag));
         w.put(&slot._reserved);

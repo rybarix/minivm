@@ -50,6 +50,10 @@ pub const Kind = enum(u8) {
     /// Raw u32s a map keeps next to its entries: hashes and its index.
     /// Holds no refs, so the GC doesn't look inside.
     table,
+    /// A closure: its function, then its captured values (closure.zig).
+    closure,
+    /// A cell: one value (closure.zig).
+    cell,
     _,
 };
 
@@ -170,7 +174,7 @@ pub const Heap = struct {
         if (h.len < header_len or h.len > heap.top - start or h.len % alignment != 0)
             return HeapError.IllegalRef;
         switch (h.kind) {
-            .array, .values, .free, .string, .map, .table => {},
+            .array, .values, .free, .string, .map, .table, .closure, .cell => {},
             _ => return HeapError.IllegalRef,
         }
         switch (h.color) {
