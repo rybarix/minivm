@@ -1683,3 +1683,38 @@ test "host API rejects refs and values no real array has" {
     try t.expectEqual(1, try vm.arrayLen(a)); // the failed calls changed nothing
     try t.expectEqual(1, (try vm.arrayPop(a)).integer);
 }
+
+test "reset brings any VM back to ready with an empty heap" {
+    var request: Value = Value.nilValue();
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .heap = Heap.init(&memory),
+        .host_functions = &.{.{ .arity = 1, .return_count = 1, .func = hostFetch, .ctx = &request }},
+        .program = try loadProgram(fetch_program),
+    };
+
+    // Suspended, with an array on the heap: reset drops both.
+    _ = try vm.arrayNew(4);
+    try vm.run(0, &.{});
+    try t.expectEqual(.suspended, vm.state);
+    vm.reset();
+    try t.expectEqual(.ready, vm.state);
+    try t.expectEqual(0, vm.heap.top);
+
+    // The same program runs again from the start.
+    try vm.run(0, &.{});
+    try vm.resumeWith(&.{.{ .integer = 1 }});
+    try t.expectEqual(2, vm.results().?[0].integer);
+
+    // And after a trap too.
+    vm.reset();
+    try vm.run(0, &.{});
+    try t.expectError(VmTrapError.HostError, vm.abortHostCall());
+    vm.reset();
+    try t.expectEqual(.ready, vm.state);
+    try t.expect(vm.trapIp() == null);
+}

@@ -1,25 +1,228 @@
 #include "minivm.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Exercises the C API the way an embedder would: build a module as bytes,
+ * register host functions, run, suspend, resume, read results and errors. */
+
+static int failures = 0;
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+      failures++;                                                              \
+    }                                                                          \
+  } while (0)
+
+/* --- a tiny module writer (the format is in src/vm/module.zig) --- */
+
+typedef struct {
+  uint8_t bytes[1024];
+  size_t len;
+} Buf;
+
+static void put_u8(Buf *b, uint8_t v) { b->bytes[b->len++] = v; }
+static void put_u16(Buf *b, uint16_t v) {
+  put_u8(b, v & 0xff);
+  put_u8(b, v >> 8);
+}
+static void put_u32(Buf *b, uint32_t v) {
+  put_u16(b, v & 0xffff);
+  put_u16(b, v >> 16);
+}
+static void put_u64(Buf *b, uint64_t v) {
+  put_u32(b, (uint32_t)v);
+  put_u32(b, (uint32_t)(v >> 32));
+}
+
+/* Instructions: the opcode in the low byte, a 24-bit operand above it. */
+enum {
+  OP_ADD = 0x02, OP_RET = 0x0d, OP_PUSH_CONST = 0x0e, OP_LOAD_LOCAL = 0x0f,
+  OP_STORE_LOCAL = 0x10, OP_ARRAY_NEW = 0x17, OP_ARRAY_GET = 0x19,
+  OP_ARRAY_PUSH = 0x1b, OP_DUP = 0x1d, OP_CALL_HOST = 0x20,
+};
+#define ins(op, imm) ((uint32_t)(op) | ((uint32_t)(imm) << 8))
+
+/* fn 0, no arguments:
+ *   r = fetch([7])          import 0 (1 -> 1), the host suspends
+ *   return add(r[0], r[1])  import 1 (2 -> 1), the host answers at once
+ */
+static Buf fetch_module(void) {
+  static const uint32_t code[] = {
+      ins(OP_ARRAY_NEW, 1), ins(OP_DUP, 0), ins(OP_PUSH_CONST, 0),
+      ins(OP_ARRAY_PUSH, 0), ins(OP_CALL_HOST, 0),               /* r = fetch([7]) */
+      ins(OP_STORE_LOCAL, 0), ins(OP_LOAD_LOCAL, 0), ins(OP_PUSH_CONST, 1),
+      ins(OP_ARRAY_GET, 0), ins(OP_LOAD_LOCAL, 0), ins(OP_PUSH_CONST, 2),
+      ins(OP_ARRAY_GET, 0), ins(OP_CALL_HOST, 1), ins(OP_RET, 0), /* add(r[0], r[1]) */
+  };
+  static const int64_t constants[] = {7, 0, 1};
+  const uint32_t ncode = sizeof code / sizeof code[0];
+
+  Buf b = {.len = 0};
+  memcpy(b.bytes, "MVM\0", 4);
+  b.len = 4;
+  put_u16(&b, 1); /* version */
+  put_u16(&b, 0);
+  put_u32(&b, 2); /* imports */
+  put_u32(&b, 1); /* functions */
+  put_u32(&b, 3); /* constants */
+  put_u32(&b, ncode);
+  put_u8(&b, 1), put_u8(&b, 1); /* fetch: 1 -> 1 */
+  put_u8(&b, 2), put_u8(&b, 1); /* add: 2 -> 1 */
+  /* entry_ip, arity, return_count, locals_count, max_operands, reserved */
+  put_u32(&b, 0), put_u8(&b, 0), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 3), put_u16(&b, 0);
+  for (int i = 0; i < 3; i++) {
+    put_u8(&b, MINIVM_INTEGER);
+    for (int j = 0; j < 7; j++) put_u8(&b, 0);
+    put_u64(&b, (uint64_t)constants[i]);
+  }
+  for (uint32_t i = 0; i < ncode; i++) put_u32(&b, code[i]);
+  return b;
+}
+
+/* --- the host --- */
+
+typedef struct {
+  int fetch_calls;
+  int fail; /* answer every call with MINIVM_HOST_FAILED */
+  MiniVmValue request;
+} Host;
+
+static int32_t dispatch(void *ctx, MiniVm *vm, uint32_t index,
+                        const MiniVmValue *args, uint32_t nargs,
+                        MiniVmValue *results, uint32_t nresults) {
+  (void)vm;
+  Host *host = ctx;
+  if (host->fail) return MINIVM_HOST_FAILED;
+  switch (index) {
+  case 0: /* fetch(request): answered later */
+    host->fetch_calls++;
+    host->request = args[0];
+    return MINIVM_HOST_SUSPENDED;
+  case 1: /* add(a, b) */
+    if (nargs != 2 || nresults != 1) return MINIVM_HOST_FAILED;
+    results[0].tag = MINIVM_INTEGER;
+    results[0].as.integer = args[0].as.integer + args[1].as.integer;
+    return MINIVM_HOST_RETURNED;
+  }
+  return MINIVM_HOST_FAILED;
+}
+
+static MiniVmValue integer(int64_t i) {
+  MiniVmValue v = {.tag = MINIVM_INTEGER};
+  v.as.integer = i;
+  return v;
+}
+
+static const char *last_error(MiniVm *vm) { return minivm_error_name(minivm_error(vm)); }
 
 int main(void) {
-  MiniVm *vm = minivm_create();
-  if (vm == NULL) {
-    fprintf(stderr, "Failed to create VM\n");
+  Buf module = fetch_module();
+  Host host = {0};
+
+  /* One buffer is all the memory the VM gets. */
+  size_t size = minivm_buffer_size(NULL, 64 * 1024);
+  void *buffer = malloc(size);
+  CHECK(minivm_create(buffer, 64, NULL) == NULL); /* the fixed parts don't fit */
+  MiniVm *vm = minivm_create(buffer, size, NULL);
+  CHECK(vm != NULL);
+  CHECK(minivm_heap_size(vm) >= 64 * 1024 - 8); /* no program yet: the whole region */
+  CHECK(minivm_load(vm, module.bytes, module.len) == 0);
+  CHECK(minivm_heap_size(vm) < 64 * 1024 - 8);  /* the program took its share */
+  minivm_set_host(vm, dispatch, &host);
+
+  /* The run suspends in fetch. */
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_SUSPENDED);
+  CHECK(host.fetch_calls == 1);
+  CHECK(host.request.tag == MINIVM_ARRAY);
+
+  /* While suspended: build the response [request[0], 100]. */
+  uint32_t request = (uint32_t)host.request.as.raw;
+  MiniVmValue response, first;
+  CHECK(minivm_array_new(vm, 2, &response) == 0);
+  CHECK(minivm_array_get(vm, request, 0, &first) == 0);
+  CHECK(first.as.integer == 7);
+  MiniVmValue hundred = integer(100);
+  CHECK(minivm_array_push(vm, (uint32_t)response.as.raw, &first) == 0);
+  CHECK(minivm_array_push(vm, (uint32_t)response.as.raw, &hundred) == 0);
+
+  /* Resume: the guest adds both elements through the host's add. */
+  CHECK(minivm_resume(vm, &response, 1) == MINIVM_FINISHED);
+  CHECK(minivm_result_count(vm) == 1);
+  MiniVmValue result;
+  CHECK(minivm_result(vm, 0, &result) == 0);
+  CHECK(result.tag == MINIVM_INTEGER && result.as.integer == 107);
+  printf("fetch + add through the host: %lld\n", (long long)result.as.integer);
+
+  /* Rejected calls change nothing and say why. */
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_FINISHED);
+  CHECK(strcmp(last_error(vm), "NotReady") == 0);
+  CHECK(minivm_resume(vm, NULL, 0) == MINIVM_FINISHED);
+  CHECK(strcmp(last_error(vm), "NotSuspended") == 0);
+
+  /* Run again after a reset. This time give up on the fetch. */
+  minivm_reset(vm);
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_SUSPENDED);
+  MiniVmValue forged = {.tag = MINIVM_ARRAY};
+  forged.as.raw = 12;
+  CHECK(minivm_resume(vm, &forged, 1) == MINIVM_SUSPENDED); /* a made-up handle */
+  CHECK(strcmp(last_error(vm), "IllegalRef") == 0);
+  CHECK(minivm_abort_host_call(vm) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(vm), "HostError") == 0);
+  CHECK(minivm_trap_ip(vm) == 4); /* the call_host */
+
+  /* A host function that fails ends the run. */
+  minivm_reset(vm);
+  host.fail = 1;
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(vm), "HostError") == 0);
+  host.fail = 0;
+
+  /* Fuel: 3 instructions aren't enough. */
+  minivm_reset(vm);
+  minivm_set_fuel(vm, 3);
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(vm), "OutOfFuel") == 0);
+  CHECK(minivm_get_fuel(vm) == 0);
+  minivm_set_fuel(vm, UINT64_MAX);
+
+  /* A malformed module is rejected and leaves no program. */
+  module.bytes[0] = 'X';
+  CHECK(strcmp(minivm_error_name(minivm_load(vm, module.bytes, module.len)), "BadMagic") == 0);
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_READY); /* nothing to run */
+  CHECK(strcmp(last_error(vm), "IllegalFunction") == 0);
+  module.bytes[0] = 'M';
+  CHECK(strcmp(minivm_error_name(minivm_load(vm, module.bytes, module.len - 1)), "Truncated") == 0);
+  CHECK(minivm_load(vm, module.bytes, module.len) == 0); /* a good one loads again */
+  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_SUSPENDED);
+
+  /* The smallest region the program fits in: below it the load fails, and
+   * at it the heap is too small for the guest's first array. */
+  size_t region = 0;
+  int32_t err;
+  void *small = NULL;
+  MiniVm *tiny = NULL;
+  do {
+    free(small);
+    region += 8;
+    small = malloc(minivm_buffer_size(NULL, region));
+    tiny = minivm_create(small, minivm_buffer_size(NULL, region), NULL);
+    err = minivm_load(tiny, module.bytes, module.len);
+    CHECK(err == 0 || strcmp(minivm_error_name(err), "OutOfMemory") == 0);
+  } while (err != 0 && region < 4096);
+  printf("program fits in a %zu-byte region, leaving %u bytes of heap\n", region, minivm_heap_size(tiny));
+  minivm_set_host(tiny, dispatch, &host);
+  CHECK(minivm_run(tiny, 0, NULL, 0) == MINIVM_TRAPPED);
+  CHECK(strcmp(last_error(tiny), "HeapExhausted") == 0);
+  free(small);
+
+  free(buffer); /* the VM is gone with its buffer */
+
+  if (failures) {
+    fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
   }
-
-  puts("VM created successfully");
-
-  minivm_set_fuel(vm, 1000);
-  if (minivm_get_fuel(vm) != 1000) {
-    fprintf(stderr, "Fuel not set\n");
-    minivm_destroy(vm);
-    return 1;
-  }
-  puts("Fuel set successfully");
-
-  minivm_destroy(vm);
-  puts("VM destroyed successfully");
-
+  puts("all C API checks passed");
   return 0;
 }

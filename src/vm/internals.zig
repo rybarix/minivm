@@ -170,7 +170,7 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
 /// One entry of the program's function table. Everything `call` needs to
 /// set up a frame. `loadProgram` checks
 /// `entry_ip < code.len` and `arity <= locals_count`, and `call` re-checks what it relies on.
-const FnProto = struct {
+pub const FnProto = struct {
     /// First instruction of the function.
     entry_ip: u32,
     /// Arguments popped from the caller's operand stack. They become the
@@ -681,6 +681,19 @@ pub const Vm = struct {
         vm.state = .running;
 
         try vm.execute();
+    }
+
+    /// Back to READY, from any state: drops the current run (its stack,
+    /// frames and any pending host call) and every heap object. Keeps the
+    /// program, the host functions, the fuel and `gc_runs`.
+    pub fn reset(vm: *Vm) void {
+        vm.ip = 0;
+        vm.sp = 0;
+        vm.fp = 0;
+        vm.trap_ip = 0;
+        vm.pending = .{};
+        vm.heap = Heap.init(vm.heap.memory);
+        vm.state = .ready;
     }
 
     /// The entry function's results once the run has finished, null before.

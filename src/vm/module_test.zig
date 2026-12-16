@@ -1,0 +1,131 @@
+const std = @import("std");
+const t = std.testing;
+
+const internals = @import("./internals.zig");
+const module = @import("./module.zig");
+const Value = @import("./value.zig").Value;
+const Vm = internals.Vm;
+const Frame = internals.Frame;
+const Program = internals.Program;
+const Instruction = internals.Instruction;
+const ModuleError = module.ModuleError;
+
+const k0: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 0 } };
+const k1: Instruction = .{ .unsig = .{ .op = .push_const, .imm = 1 } };
+const add: Instruction = .{ .simple = .{ .op = .add } };
+const ret: Instruction = .{ .simple = .{ .op = .ret } };
+
+/// return add(2, 40) through the host. Uses every section, and the extra
+/// constants cover every scalar kind.
+const sample: Program = .{
+    .code = &.{ k0, k1, .{ .unsig = .{ .op = .call_host, .imm = 0 } }, ret },
+    .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
+    .constants = &.{ .{ .integer = 2 }, .{ .integer = 40 }, .{ .float = 0.5 }, .{ .boolean = true }, Value.nilValue() },
+    .imports = &.{.{ .arity = 2, .return_count = 1 }},
+};
+
+fn hostAdd(_: ?*anyopaque, _: *Vm, args: []const Value, results: []Value) anyerror!internals.HostResult {
+    results[0] = .{ .integer = args[0].integer + args[1].integer };
+    return .returned;
+}
+
+test "module round-trips a program, and the parsed program runs" {
+    const bytes = try module.encode(t.allocator, sample);
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings("MVM\x00", bytes[0..4]);
+
+    var m = try module.parse(t.allocator, bytes);
+    defer m.deinit(t.allocator);
+
+    // Same program back, field for field.
+    const p = m.program();
+    try t.expectEqual(sample.code.len, p.code.len);
+    for (sample.code, p.code) |want, got| try t.expectEqual(want.raw, got.raw);
+    try t.expectEqualSlices(internals.FnProto, sample.functions, p.functions);
+    try t.expectEqualSlices(internals.HostImport, sample.imports, p.imports);
+    for (sample.constants, p.constants) |want, got| try t.expect(want.equal(got) or (want == .nil and got == .nil));
+
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .program = try internals.loadProgram(p),
+        .host_functions = &.{.{ .arity = 2, .return_count = 1, .func = hostAdd }},
+    };
+    try vm.run(0, &.{});
+    try t.expectEqual(42, vm.results().?[0].integer);
+}
+
+test "module of an empty program is just the header" {
+    const bytes = try module.encode(t.allocator, .{});
+    defer t.allocator.free(bytes);
+    try t.expectEqual(24, bytes.len);
+    var m = try module.parse(t.allocator, bytes);
+    m.deinit(t.allocator);
+}
+
+test "module rejects every cut-off version of a valid module" {
+    const bytes = try module.encode(t.allocator, sample);
+    defer t.allocator.free(bytes);
+
+    for (0..bytes.len) |len| {
+        // Short prefixes can't even hold the magic, which reads as Truncated too.
+        t.expectError(ModuleError.Truncated, module.parse(t.allocator, bytes[0..len])) catch |e| {
+            std.debug.print("prefix length: {d}\n", .{len});
+            return e;
+        };
+    }
+}
+
+test "module rejects malformed bytes" {
+    const good = try module.encode(t.allocator, sample);
+    defer t.allocator.free(good);
+
+    // Offsets in `sample`'s encoding: header 24, imports 2, functions 12,
+    // so constants start at 38 and the function's reserved u16 sits at 36.
+    const TestCase = struct { name: []const u8, at: usize, byte: u8, expected: ModuleError };
+    const cases = [_]TestCase{
+        .{ .name = "bad magic", .at = 0, .byte = 'X', .expected = ModuleError.BadMagic },
+        .{ .name = "newer version", .at = 4, .byte = 2, .expected = ModuleError.UnsupportedVersion },
+        .{ .name = "header reserved", .at = 6, .byte = 1, .expected = ModuleError.ReservedNotZero },
+        .{ .name = "function reserved", .at = 36, .byte = 1, .expected = ModuleError.ReservedNotZero },
+        .{ .name = "constant tag no Value has", .at = 38, .byte = 99, .expected = ModuleError.InvalidConstant },
+        .{ .name = "constant reserved byte", .at = 39, .byte = 1, .expected = ModuleError.InvalidConstant },
+        .{ .name = "more code than bytes", .at = 20, .byte = 5, .expected = ModuleError.Truncated },
+        .{ .name = "less code than bytes", .at = 20, .byte = 3, .expected = ModuleError.TrailingBytes },
+    };
+
+    for (cases) |case| {
+        const bytes = try t.allocator.dupe(u8, good);
+        defer t.allocator.free(bytes);
+        bytes[case.at] = case.byte;
+        t.expectError(case.expected, module.parse(t.allocator, bytes)) catch |e| {
+            std.debug.print("case: {s}\n", .{case.name});
+            return e;
+        };
+    }
+
+    // A byte after the code.
+    const longer = try std.mem.concat(t.allocator, u8, &.{ good, "\x00" });
+    defer t.allocator.free(longer);
+    try t.expectError(ModuleError.TrailingBytes, module.parse(t.allocator, longer));
+}
+
+test "module with huge counts fails before allocating" {
+    // Counts of maxInt(u32) in a 24-byte input: rejected by the size check,
+    // so the failing allocator is never asked for anything.
+    var bytes: [24]u8 = undefined;
+    @memcpy(bytes[0..4], module.magic);
+    std.mem.writeInt(u16, bytes[4..6], module.version, .little);
+    std.mem.writeInt(u16, bytes[6..8], 0, .little);
+    for (0..4) |i| std.mem.writeInt(u32, bytes[8 + 4 * i ..][0..4], std.math.maxInt(u32), .little);
+
+    try t.expectError(ModuleError.Truncated, module.parse(t.failing_allocator, &bytes));
+}
+
+test "module can't carry an array constant" {
+    try t.expectError(module.EncodeError.InvalidConstant, module.encode(t.allocator, .{
+        .constants = &.{.{ .array = @import("./heap.zig").Ref.toRef(8) }},
+    }));
+}
