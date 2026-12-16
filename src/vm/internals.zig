@@ -1,6 +1,7 @@
 const Value = @import("./value.zig").Value;
 const heap_mod = @import("./heap.zig");
 const array = @import("./array.zig");
+const gc = @import("./gc.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
@@ -454,6 +455,15 @@ pub const Vm = struct {
     /// Guest objects (arrays). Empty by default: every allocation traps
     /// with HeapExhausted.
     heap: Heap = .empty,
+    /// Buffer for the GC's worklist of gray blocks. Any size works, even
+    /// empty (the default): a small one only makes marking walk the heap more.
+    gc_worklist: []Ref = &.{},
+    /// Testing aid: collect before every allocating instruction, not just
+    /// when the heap is full. A ref the GC can't see (a missed root) then
+    /// gets freed right away, and the next use traps with IllegalRef.
+    gc_stress: bool = false,
+    /// Collections so far. Never reset by the VM.
+    gc_runs: u64 = 0,
     /// Instructions the guest may still execute. Each one costs 1.
     /// At 0 the run traps with OutOfFuel before executing the next instruction.
     fuel: u64 = @import("std").math.maxInt(u64),
@@ -749,11 +759,43 @@ pub const Vm = struct {
         vm.sp = frame.operand_base + ops.sp;
     }
 
+    /// Frees every heap block the guest can no longer reach. Stop-the-world:
+    /// runs inside an instruction, and only at the start of an allocating
+    /// handler or after its allocation failed (never inside array.zig, where
+    /// refs live in Zig locals).
+    ///
+    /// Roots are `stack[0..sp]`: every frame's locals and operands. Handlers
+    /// pop from a local OperandStack view and write `vm.sp` back only at the
+    /// end, so the operands a handler popped are still roots while it runs.
+    fn collect(vm: *Vm) VmTrapError!void {
+        var wl = gc.Worklist.init(vm.gc_worklist);
+        gc.mark(&vm.heap, vm.stack[0..vm.sp], &wl) catch return VmTrapError.IllegalRef;
+        gc.sweep(&vm.heap) catch return VmTrapError.IllegalRef;
+        vm.gc_runs += 1;
+    }
+
+    /// In stress mode, collects before an allocating instruction does its work.
+    fn stressCollect(vm: *Vm) VmTrapError!void {
+        if (vm.gc_stress) try vm.collect();
+    }
+
+    /// For a failed allocation: rethrows anything but HeapExhausted. For
+    /// that, collects, so the caller can retry once. If the retry fails too,
+    /// the heap is full of live data and HeapExhausted reaches the guest.
+    fn collectAfter(vm: *Vm, err: array.ArrayError) VmTrapError!void {
+        if (err != error.HeapExhausted) return err;
+        try vm.collect();
+    }
+
     /// Pushes a new empty array with room for `capacity` elements.
     fn handleArrayNew(vm: *Vm, capacity: u24) VmTrapError!void {
         const frame = try vm.activeFrame();
         var ops = try vm.frameOperands(frame);
-        const ref = try array.new(&vm.heap, capacity);
+        try vm.stressCollect();
+        const ref = array.new(&vm.heap, capacity) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try array.new(&vm.heap, capacity);
+        };
         try ops.push(.{ .array = ref });
         vm.sp = frame.operand_base + ops.sp;
     }
@@ -794,7 +836,11 @@ pub const Vm = struct {
         var ops = try vm.frameOperands(frame);
         const value = try ops.pop();
         const ref = try popArray(&ops);
-        try array.push(&vm.heap, ref, value);
+        try vm.stressCollect();
+        array.push(&vm.heap, ref, value) catch |err| {
+            try vm.collectAfter(err);
+            try array.push(&vm.heap, ref, value);
+        };
         vm.sp = frame.operand_base + ops.sp;
     }
 

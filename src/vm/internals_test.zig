@@ -39,12 +39,21 @@ const call1: Instruction = .{ .unsig = .{ .op = .call, .imm = 1 } };
 const call2: Instruction = .{ .unsig = .{ .op = .call, .imm = 2 } };
 
 /// Runs function 0 of `program` on a fresh VM and expects it to finish
-/// with exactly `expected` as results.
+/// with exactly `expected` as results. Runs it twice: normally, and in GC
+/// stress mode, which catches a ref an instruction forgot to keep rooted.
 fn expectRun(program: Program, args: []const Value, expected: []const Value) !void {
+    try expectRunOnce(program, args, expected, false);
+    expectRunOnce(program, args, expected, true) catch |e| {
+        std.debug.print("in GC stress mode\n", .{});
+        return e;
+    };
+}
+
+fn expectRunOnce(program: Program, args: []const Value, expected: []const Value, gc_stress: bool) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
     var memory: [256]u8 align(heap_mod.alignment) = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program) };
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program), .gc_stress = gc_stress };
 
     try vm.run(0, args);
     const r = vm.results().?;
@@ -58,11 +67,20 @@ fn expectRun(program: Program, args: []const Value, expected: []const Value) !vo
 }
 
 /// Runs function 0 of `program` on a fresh VM and expects it to trap.
+/// Like expectRun, runs it normally and in GC stress mode.
 fn expectTrap(program: Program, args: []const Value, expected: VmTrapError) !void {
+    try expectTrapOnce(program, args, expected, false);
+    expectTrapOnce(program, args, expected, true) catch |e| {
+        std.debug.print("in GC stress mode\n", .{});
+        return e;
+    };
+}
+
+fn expectTrapOnce(program: Program, args: []const Value, expected: VmTrapError, gc_stress: bool) !void {
     var stack: [16]Value = undefined;
     var frames: [4]Frame = undefined;
     var memory: [256]u8 align(heap_mod.alignment) = undefined;
-    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program) };
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(program), .gc_stress = gc_stress };
 
     try t.expectError(expected, vm.run(0, args));
     try t.expectEqual(.trapped, vm.state);
@@ -994,6 +1012,13 @@ test "vm array get, set, push and pop" {
             .expected = &.{ .{ .integer = 20 }, .{ .integer = 1 } },
         },
         .{
+            .name = "push a fresh array, then read it back",
+            // The new array exists only as an operand while array_push
+            // runs: it must stay rooted through a collection there.
+            .code = &(two_elements ++ [_]Instruction{ ld0, arrayNew(0), array_push, ld0, array_pop, array_len, ret }),
+            .expected = &.{.{ .integer = 0 }},
+        },
+        .{
             .name = "an array holds another array",
             // local 1 = [], pushed into local 0; reading it back yields
             // the same array.
@@ -1122,4 +1147,93 @@ test "vm dup and drop traps" {
             .constants = &.{.{ .integer = 1 }},
         }, &.{}, case.expected) catch |e| return failed(case.name, e);
     }
+}
+
+// --- garbage collection ---
+
+/// Runs `program` (function 0, no arguments) on a VM with a small heap
+/// and returns it, finished or trapped, for inspection.
+fn runWithSmallHeap(vm: *Vm, memory: []align(heap_mod.alignment) u8, program: Program) !void {
+    vm.heap = Heap.init(memory);
+    vm.program = try loadProgram(program);
+    try vm.run(0, &.{});
+}
+
+const lt_op: Instruction = .{ .simple = .{ .op = .lt } };
+const add_op: Instruction = .{ .simple = .{ .op = .add } };
+
+test "gc lets a loop allocate far more than the heap holds" {
+    // keep = [7]
+    // for (i = 0; i < 1000; i += 1) { _ = array_new(4) }   // 96 bytes of garbage each
+    // return keep[0]
+    const code = [_]Instruction{
+        arrayNew(0), st1, ld1, k2, array_push, // 0..4: keep = [7]
+        k0, st0, // 5..6: i = 0
+        ld0, k1, lt_op, // 7..9: loop: i < 1000
+        .{ .sig = .{ .op = .if_false_goto, .imm = 7 } }, // 10: else goto end (18)
+        arrayNew(4), drop, // 11..12: garbage
+        ld0, k3, add_op, st0, // 13..16: i += 1
+        .{ .sig = .{ .op = .goto, .imm = -11 } }, // 17: goto loop (7)
+        ld1, k0, array_get, ret, // 18..21: end: return keep[0]
+    };
+    const program: Program = .{
+        .code = &code,
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 2, .max_operands = 2, .return_count = 1 },
+        },
+        .constants = &.{ .{ .integer = 0 }, .{ .integer = 1000 }, .{ .integer = 7 }, .{ .integer = 1 } },
+    };
+
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+    try runWithSmallHeap(&vm, &memory, program);
+
+    try t.expectEqual(7, vm.results().?[0].integer); // keep survived every collection
+    // 1000 * 96 bytes through a 256-byte heap: it had to collect many times.
+    try t.expect(vm.gc_runs > 100);
+}
+
+test "gc can't free live data: a heap full of it still traps" {
+    // keep = []; loop { keep.push(array_new(0)) }   // everything stays reachable
+    const code = [_]Instruction{
+        arrayNew(0), st0, // 0..1
+        ld0, arrayNew(0), array_push, // 2..4: loop
+        .{ .sig = .{ .op = .goto, .imm = -4 } }, // 5: goto loop (2)
+    };
+    const program: Program = .{
+        .code = &code,
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 2, .return_count = 0 },
+        },
+    };
+
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [512]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames };
+    try t.expectError(VmTrapError.HeapExhausted, runWithSmallHeap(&vm, &memory, program));
+    try t.expect(vm.gc_runs > 0); // it tried before giving up
+}
+
+test "gc in stress mode collects before every allocating instruction" {
+    // a = []; a.push(1); a.push(2); return len(a)  -- 3 allocating instructions
+    const code = [_]Instruction{ arrayNew(0), st0, ld0, k0, array_push, ld0, k0, array_push, ld0, array_len, ret };
+    const program: Program = .{
+        .code = &code,
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 1, .max_operands = 2, .return_count = 1 },
+        },
+        .constants = &.{.{ .integer = 1 }},
+    };
+
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var memory: [256]u8 align(heap_mod.alignment) = undefined;
+    var vm = Vm{ .stack = &stack, .frames = &frames, .gc_stress = true };
+    try runWithSmallHeap(&vm, &memory, program);
+
+    try t.expectEqual(2, vm.results().?[0].integer);
+    try t.expectEqual(3, vm.gc_runs);
 }
