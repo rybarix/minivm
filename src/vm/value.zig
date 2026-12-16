@@ -1,5 +1,7 @@
 const std = @import("std");
-const Ref = @import("./heap.zig").Ref;
+
+const heap = @import("./heap.zig");
+const Ref = heap.Ref;
 
 pub const String = struct {
     bytes: []const u8,
@@ -39,14 +41,23 @@ pub const HashMap = std.HashMap(
     std.hash_map.default_max_load_percentage,
 );
 
-pub const Value = union(enum) {
+pub const ValueTag = enum(u8) {
+    nil,
+    integer,
+    float,
+    boolean,
+    string,
+    hashmap,
+    array,
+};
+
+pub const Value = union(ValueTag) {
     nil: void,
     integer: i64,
     float: f64,
     boolean: bool,
-    string: String,
-    hashmap: *HashMap,
-    /// An array object in the VM heap.
+    string: Ref,
+    hashmap: Ref,
     array: Ref,
 
     pub fn nilValue() Value {
@@ -70,7 +81,7 @@ pub const Value = union(enum) {
             },
             // Identity: the same array object, not equal contents.
             .array => |a| switch (rhs) {
-                .array => |b| a == b,
+                .array => |b| a.eql(b),
                 else => false,
             },
             else => false,
@@ -82,8 +93,8 @@ pub const SlotError = error{
     /// Bytes that no encoded Value can have. Heap memory is VM-internal,
     /// so this means a VM bug, caught before it becomes UB.
     IllegalRef,
-    /// The value can't be stored in the heap (the old host-allocated
-    /// string/hashmap; the guest can't produce them).
+    /// The value can't be stored in the heap yet (strings and hashmaps
+    /// have no heap representation so far; the guest can't produce them).
     TypeMismatch,
 };
 
@@ -126,8 +137,8 @@ pub const Slot = extern struct {
                 1 => .{ .boolean = true },
                 else => SlotError.IllegalRef,
             },
-            array => .{ .array = @fromBackingInt(@intCast(std.math.cast(u32, slot.payload) orelse
-                return SlotError.IllegalRef)) },
+            array => .{ .array = Ref.toRef(std.math.cast(u32, slot.payload) orelse
+                return SlotError.IllegalRef) },
             else => SlotError.IllegalRef,
         };
     }
@@ -135,6 +146,8 @@ pub const Slot = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Slot) == 16);
+    // Slots sit in heap payloads, which start at multiples of heap.alignment.
+    std.debug.assert(heap.alignment % @alignOf(Slot) == 0);
 }
 
 fn integerValue(raw: i64) Value {
@@ -147,10 +160,6 @@ fn floatValue(raw: f64) Value {
 
 fn booleanValue(raw: bool) Value {
     return .{ .boolean = raw };
-}
-
-fn stringValue(allocator: std.mem.Allocator, raw: []const u8) !Value {
-    return .{ .string = try String.init(allocator, raw) };
 }
 
 fn createHashMap(allocator: std.mem.Allocator) !*HashMap {
@@ -199,40 +208,10 @@ test "map finds a string key by content" {
     var map = try createHashMap(allocator);
     defer destroyHashMap(allocator, map);
 
-    try putHashMap(map, key, .{ .string = key });
+    try putHashMap(map, key, .{ .integer = 42 });
 
     const value = map.get(lookup) orelse
         return error.ExpectedValue;
 
-    try std.testing.expectEqualStrings(
-        "hello",
-        value.string.bytes,
-    );
-}
-
-test "nested map" {
-    const allocator = std.testing.allocator;
-
-    const key = try String.init(allocator, "nested");
-    defer key.deinit(allocator);
-
-    var map = HashMap.init(allocator);
-    defer map.deinit();
-
-    var nestedMap = HashMap.init(allocator);
-    defer nestedMap.deinit();
-
-    const nestedKey = try String.init(allocator, "nestedKey");
-    defer nestedKey.deinit(allocator);
-
-    const val = try String.init(allocator, "value");
-    defer val.deinit(allocator);
-    try nestedMap.put(nestedKey, .{ .string = val });
-
-    try map.put(key, .{ .hashmap = &nestedMap });
-
-    const nested = map.get(key).?.hashmap;
-    const actual = nested.get(nestedKey).?.string;
-
-    try std.testing.expectEqualDeep(val, actual);
+    try std.testing.expectEqual(42, value.integer);
 }

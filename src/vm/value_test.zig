@@ -5,6 +5,7 @@ const value_mod = @import("./value.zig");
 const Value = value_mod.Value;
 const Slot = value_mod.Slot;
 const SlotError = value_mod.SlotError;
+const Ref = @import("./heap.zig").Ref;
 
 test "slot round-trips every storable value" {
     const values = [_]Value{
@@ -15,7 +16,7 @@ test "slot round-trips every storable value" {
         .{ .float = std.math.inf(f64) },
         .{ .boolean = true },
         .{ .boolean = false },
-        .{ .array = @fromBackingInt(@intCast(std.math.maxInt(u32))) },
+        .{ .array = Ref.toRef(std.math.maxInt(u32)) },
     };
     for (values) |v| {
         const back = try (try Slot.encode(v)).decode();
@@ -41,14 +42,14 @@ test "slot rejects bytes no encoded value can have" {
     for (cases) |slot| try t.expectError(SlotError.IllegalRef, slot.decode());
 }
 
-test "slot refuses host-allocated values" {
-    const host_string: Value = .{ .string = .{ .bytes = "host memory", .hash = 0 } };
-    try t.expectError(SlotError.TypeMismatch, Slot.encode(host_string));
+test "slot refuses values with no heap representation yet" {
+    try t.expectError(SlotError.TypeMismatch, Slot.encode(.{ .string = Ref.toRef(8) }));
+    try t.expectError(SlotError.TypeMismatch, Slot.encode(.{ .hashmap = Ref.toRef(8) }));
 }
 
 test "arrays compare by identity" {
-    const a: Value = .{ .array = @fromBackingInt(@intCast(8)) };
-    const b: Value = .{ .array = @fromBackingInt(@intCast(40)) };
+    const a: Value = .{ .array = Ref.toRef(8) };
+    const b: Value = .{ .array = Ref.toRef(40) };
     try t.expect(a.equal(a));
     try t.expect(!a.equal(b));
     try t.expect(!a.equal(.{ .integer = 8 }));

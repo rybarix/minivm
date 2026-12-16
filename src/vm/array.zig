@@ -140,7 +140,7 @@ fn slots(heap: *const Heap, obj: *const ArrayObject) ArrayError![]Slot {
 
 /// The first `count` Slots of the `values` block at `offset`, checked.
 fn storageSlots(heap: *const Heap, offset: u32, count: u32) ArrayError![]Slot {
-    const ref: Ref = @fromBackingInt(@intCast(offset));
+    const ref = Ref.toRef(offset);
     if ((try heap.header(ref)).kind != .values) return ArrayError.IllegalRef;
     const bytes = try heap.payload(ref);
     if (bytes.len / @sizeOf(Slot) < count) return ArrayError.IllegalRef;

@@ -151,7 +151,7 @@ test "vm run rejects bad input and stays ready" {
         .{
             .name = "non-scalar argument",
             .index = 0,
-            .args = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
+            .args = &.{.{ .string = heap_mod.Ref.toRef(8) }},
             .expected = RunError.NonScalarArgument,
         },
         .{
@@ -264,7 +264,7 @@ test "loadProgram rejects malformed programs" {
             .name = "non-scalar constant",
             .program = .{
                 .code = &.{ret},
-                .constants = &.{.{ .string = .{ .bytes = "host memory", .hash = 0 } }},
+                .constants = &.{.{ .string = heap_mod.Ref.toRef(8) }},
             },
             .expected = LoadError.InvalidConstant,
         },

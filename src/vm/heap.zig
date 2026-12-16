@@ -12,24 +12,46 @@
 
 const std = @import("std");
 
-/// A heap object: the offset of a block's payload. Never 0, since every
-/// payload comes after its block's header. A distinct type, so an ip, an
-/// index or an integer can't be passed as a ref by mistake.
-pub const Ref = enum(u32) {
-    _,
+/// A heap object: the offset of a block's payload. Never 0 for a real
+/// object, since every payload comes after its block's header. A distinct
+/// type, so an ip, an index or an integer can't be passed as a ref by mistake.
+pub const Ref = struct {
+    i: u32,
 
-    pub fn offset(ref: Ref) u32 {
-        return @backingInt(ref);
+    pub fn toRef(i: u32) Ref {
+        return .{ .i = i };
+    }
+
+    pub fn offset(self: Ref) u32 {
+        return self.i;
+    }
+
+    pub fn eql(a: Ref, b: Ref) bool {
+        return a.i == b.i;
     }
 };
 
-/// Non-exhaustive: a header byte read from memory is always a valid value,
-/// and unknown ones are rejected explicitly (never UB).
+/// What a block holds. Separate from `ValueTag`: one value can own several
+/// blocks (an array is an `array` block plus a `values` block), and scalars
+/// never get a block. Non-exhaustive: a kind byte read from memory is always
+/// a valid value, and unknown ones are rejected explicitly (never UB).
 pub const Kind = enum(u8) {
     /// An array object: length, capacity and a ref to its storage.
     array,
-    /// Storage for an array's elements: a run of Values.
+    /// Storage for an array's elements: a run of Slots.
     values,
+    /// Reserved for heap strings (not implemented yet).
+    string,
+    /// Reserved for heap hashmaps (not implemented yet).
+    map,
+    _,
+};
+
+/// Mark & sweep tri-color state. Non-exhaustive for the same reason as Kind.
+pub const Color = enum(u8) {
+    white,
+    gray,
+    black,
     _,
 };
 
@@ -37,19 +59,18 @@ pub const Header = extern struct {
     /// Whole block, header included. A multiple of `alignment`.
     len: u32,
     kind: Kind,
-    /// Reserved for the GC. 0 or 1; a u8, not a bool, so any byte read
-    /// from memory is a defined value.
-    marked: u8 = 0,
+    /// Reserved for the GC.
+    color: Color = .black,
     _reserved: u16 = 0,
 };
 
-/// Blocks start at multiples of this, so payloads can hold Values.
-pub const alignment = 8;
-pub const header_len = @sizeOf(Header);
+/// Blocks start at multiples of this. Enough for any 8-byte-aligned payload;
+/// value.zig asserts it fits a Slot.
+pub const alignment = @max(8, @alignOf(Header));
+pub const header_len = std.mem.alignForward(u32, @sizeOf(Header), alignment);
 
 comptime {
     std.debug.assert(header_len % alignment == 0);
-    std.debug.assert(@alignOf(Header) <= alignment);
 }
 
 pub const HeapError = error{
@@ -101,7 +122,7 @@ pub const Heap = struct {
         const block: *Header = @ptrCast(@alignCast(&heap.memory[start]));
         block.* = .{ .len = block_len, .kind = kind };
         @memset(heap.memory[start + header_len .. start + block_len], 0);
-        return @fromBackingInt(@intCast(start + header_len));
+        return Ref.toRef(start + header_len);
     }
 
     /// The header of `ref`'s block, checked: the block lies inside the used
@@ -116,10 +137,14 @@ pub const Heap = struct {
         if (h.len < header_len or h.len > heap.top - start or h.len % alignment != 0)
             return HeapError.IllegalRef;
         switch (h.kind) {
-            .array, .values => {},
+            .array, .values, .string, .map => {},
             _ => return HeapError.IllegalRef,
         }
-        if (h.marked > 1 or h._reserved != 0) return HeapError.IllegalRef;
+        switch (h.color) {
+            .white, .gray, .black => {},
+            _ => return HeapError.IllegalRef,
+        }
+        if (h._reserved != 0) return HeapError.IllegalRef;
         return h;
     }
 

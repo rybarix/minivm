@@ -36,6 +36,7 @@ const Opcode = enum(u8) {
     array_pop = 0x1c,
     dup = 0x1d,
     drop = 0x1e,
+    // concat = 0x1f,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
