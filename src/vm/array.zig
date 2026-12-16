@@ -97,6 +97,14 @@ pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
     obj.len += 1; // len < cap here, so no overflow
 }
 
+/// The array's storage block, or null while it has none (`cap == 0`).
+/// For the GC, which traces the storage block's Slots itself.
+pub fn storageOf(heap: *const Heap, ref: Ref) ArrayError!?Ref {
+    const obj = try object(heap, ref);
+    if (obj.cap == 0) return null;
+    return Ref.toRef(obj.storage);
+}
+
 /// Removes and returns the last element.
 pub fn pop(heap: *const Heap, ref: Ref) ArrayError!Value {
     const obj = try object(heap, ref);
@@ -104,8 +112,8 @@ pub fn pop(heap: *const Heap, ref: Ref) ArrayError!Value {
 
     const s = try slots(heap, obj);
     const value = try s[obj.len - 1].decode();
-    // Not observable (only 0..len is ever read, and the GC will trace only
-    // 0..len); it just keeps the live storage tidy. Storage abandoned by a
+    // Not observable to the guest (only 0..len is ever read). The GC traces
+    // the whole storage block, so this also drops the popped value's ref. Storage abandoned by a
     // grow still holds old elements, refs included, until the GC frees it.
     s[obj.len - 1] = .{ .tag = .nil, .as = .{ .raw = 0 } };
     obj.len -= 1;

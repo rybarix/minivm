@@ -23,4 +23,6 @@ test {
     _ = @import("value_test.zig");
     _ = @import("array.zig");
     _ = @import("array_test.zig");
+    _ = @import("gc.zig");
+    _ = @import("gc_test.zig");
 }

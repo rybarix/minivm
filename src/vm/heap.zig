@@ -55,8 +55,8 @@ pub const Header = extern struct {
     /// Whole block, header included. A multiple of `alignment`.
     len: u32,
     kind: Kind,
-    /// Reserved for the GC.
-    color: Color = .black,
+    /// Mark state. Every block starts white (see gc.zig).
+    color: Color = .white,
     _reserved: u16 = 0,
 };
 
