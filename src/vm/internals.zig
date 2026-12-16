@@ -3,6 +3,7 @@ const heap_mod = @import("./heap.zig");
 const array = @import("./array.zig");
 const gc = @import("./gc.zig");
 const builtins = @import("./builtins.zig");
+const string = @import("./string.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
@@ -31,15 +32,17 @@ const Opcode = enum(u8) {
     gt = 0x15,
     ge = 0x16,
     array_new = 0x17,
-    array_len = 0x18,
+    /// Elements of an array, code points of a string.
+    len = 0x18,
     array_get = 0x19,
     array_set = 0x1a,
     array_push = 0x1b,
     array_pop = 0x1c,
     dup = 0x1d,
     drop = 0x1e,
-    // concat = 0x1f,
+    concat = 0x1f,
     call_import = 0x20,
+    push_string = 0x21,
     /// Opcodes come from untrusted bytes: any other value is a valid enum
     /// value (not UB) and traps with IllegalInstruction.
     _,
@@ -72,6 +75,8 @@ pub const Program = struct {
     /// names and signatures: `Vm.bindings` supplies the functions, the VM's
     /// own for `std.` names and the host's for the rest.
     imports: []const Import = &.{},
+    /// Text, indexed by `push_string imm24`. Must be valid UTF-8.
+    strings: []const []const u8 = &.{},
 };
 
 /// A function the program calls, as the program expects it.
@@ -197,6 +202,8 @@ pub const LoadError = error{
     /// An import names a `std.` builtin this VM doesn't have, or has with
     /// another signature.
     UnknownBuiltin,
+    /// A program string isn't valid UTF-8.
+    InvalidUtf8,
 };
 
 /// A Program that passed `loadProgram`. Create it only through
@@ -212,6 +219,9 @@ pub const LoadedProgram = struct {
     /// Every entry has a valid name, `return_count <= max_host_results`,
     /// and a `std.` name is a builtin with the same signature.
     imports: []const Import = &.{},
+
+    /// Every entry is valid UTF-8 and at most `string.max_bytes` long.
+    strings: []const []const u8 = &.{},
 
     /// The index of the first import named `name`, for the host to bind its
     /// functions by name.
@@ -250,11 +260,20 @@ pub fn loadProgram(program: Program) LoadError!LoadedProgram {
         }
     }
 
+    for (program.strings) |text| {
+        _ = string.validate(text) catch |err| return switch (err) {
+            error.InvalidUtf8 => LoadError.InvalidUtf8,
+            // Too long for a string: no heap could ever hold it.
+            else => LoadError.ProgramTooLarge,
+        };
+    }
+
     return .{
         .code = program.code,
         .functions = program.functions,
         .constants = program.constants,
         .imports = program.imports,
+        .strings = program.strings,
     };
 }
 
@@ -528,7 +547,7 @@ pub const VmTrapError = error{
     IllegalJump,
     IllegalIp,
     IllegalFunction,
-    /// Constant index out of range, or the constant isn't a scalar.
+    /// Constant or string index out of range, or the constant isn't a scalar.
     IllegalConstant,
     /// Local index outside the current frame's locals.
     IllegalLocal,
@@ -579,7 +598,7 @@ pub const RunError = error{
 fn isScalar(value: Value) bool {
     return switch (value) {
         .nil, .integer, .float, .boolean => true,
-        .array => false,
+        .array, .string => false,
     };
 }
 
@@ -856,6 +875,21 @@ pub const Vm = struct {
         return array.pop(&vm.heap, ref);
     }
 
+    /// A new string holding `text`, which must be valid UTF-8. Like the
+    /// array API, never collects: HeapExhausted can mean garbage.
+    pub fn stringNew(vm: *Vm, text: []const u8) string.StringError!Ref {
+        const cp_len = try string.validate(text);
+        const ref = try string.alloc(&vm.heap, @intCast(text.len), cp_len);
+        @memcpy(try string.bytesMut(&vm.heap, ref), text);
+        return ref;
+    }
+
+    /// The string's UTF-8 bytes, inside the heap. Valid until the string
+    /// could be collected: the next run, resume or reset.
+    pub fn stringBytes(vm: *const Vm, ref: Ref) string.StringError![]const u8 {
+        return string.bytes(&vm.heap, ref);
+    }
+
     /// Takes `amount` fuel for work a host function does on the guest's
     /// behalf, so expensive calls count against the guest's budget like
     /// instructions do. If there isn't that much, the fuel drops to 0 and
@@ -935,8 +969,43 @@ pub const Vm = struct {
     fn handleCompare(vm: *Vm, comptime op: CompareOp) VmTrapError!void {
         const frame = try vm.activeFrame();
         var ops = try vm.frameOperands(frame);
-        try executeCompare(&ops, op);
+        if (ops.sp >= 2 and ops.storage[ops.sp - 1] == .string and ops.storage[ops.sp - 2] == .string) {
+            try vm.compareStrings(&ops, op);
+        } else {
+            try executeCompare(&ops, op);
+        }
         vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// Strings compare by content: equal bytes, or ordered byte by byte,
+    /// which for UTF-8 is code point order (like Python). Costs a fuel per
+    /// byte compared.
+    fn compareStrings(vm: *Vm, ops: *OperandStack, comptime op: CompareOp) VmTrapError!void {
+        const std = @import("std");
+        const rhs = try string.bytes(&vm.heap, try popString(ops));
+        const lhs = try string.bytes(&vm.heap, try popString(ops));
+        const result = switch (op) {
+            // Different lengths can't be equal: no need to look at the bytes.
+            .eq, .ne => blk: {
+                const same = lhs.len == rhs.len and same: {
+                    try vm.chargeWork(lhs.len);
+                    break :same std.mem.eql(u8, lhs, rhs);
+                };
+                break :blk if (op == .eq) same else !same;
+            },
+            .lt, .le, .gt, .ge => blk: {
+                try vm.chargeWork(@min(lhs.len, rhs.len));
+                const order = std.mem.order(u8, lhs, rhs);
+                break :blk switch (op) {
+                    .lt => order == .lt,
+                    .le => order != .gt,
+                    .gt => order == .gt,
+                    .ge => order != .lt,
+                    else => unreachable,
+                };
+            },
+        };
+        try ops.push(.{ .boolean = result });
     }
 
     fn handleGotoBounds(endi: u32, ip: u32, offset: i24) VmTrapError!u32 {
@@ -1127,6 +1196,7 @@ pub const Vm = struct {
     fn checkHostValue(vm: *const Vm, value: Value) error{IllegalRef}!void {
         switch (value) {
             .array => |ref| _ = array.len(&vm.heap, ref) catch return error.IllegalRef,
+            .string => |ref| _ = string.len(&vm.heap, ref) catch return error.IllegalRef,
             .nil, .integer, .float, .boolean => {},
         }
     }
@@ -1152,12 +1222,81 @@ pub const Vm = struct {
     }
 
     /// Pops an array and pushes its length.
-    fn handleArrayLen(vm: *Vm) VmTrapError!void {
+    fn handleLen(vm: *Vm) VmTrapError!void {
         const frame = try vm.activeFrame();
         var ops = try vm.frameOperands(frame);
-        const ref = try popArray(&ops);
-        try ops.push(.{ .integer = try array.len(&vm.heap, ref) });
+        const n = switch (try ops.pop()) {
+            .array => |ref| try array.len(&vm.heap, ref),
+            .string => |ref| try string.len(&vm.heap, ref),
+            else => return VmTrapError.TypeMismatch,
+        };
+        try ops.push(.{ .integer = n });
         vm.sp = frame.operand_base + ops.sp;
+    }
+
+    // --- strings ---
+
+    /// A new string with room for `byte_len` bytes holding `cp_len` code
+    /// points, for the caller to fill. A GC safepoint like `allocArray`.
+    pub fn allocString(vm: *Vm, byte_len: u32, cp_len: u32) VmTrapError!Ref {
+        try vm.stressCollect();
+        return string.alloc(&vm.heap, byte_len, cp_len) catch |err| retry: {
+            try vm.collectAfter(err);
+            break :retry try string.alloc(&vm.heap, byte_len, cp_len);
+        };
+    }
+
+    /// Takes fuel for `n` units of work (bytes copied or compared) that one
+    /// instruction or builtin does, on top of its own 1.
+    pub fn chargeWork(vm: *Vm, n: u64) VmTrapError!void {
+        vm.chargeFuel(n) catch return VmTrapError.OutOfFuel;
+    }
+
+    /// Pushes a copy of program string `index`. Costs a fuel per byte.
+    fn handlePushString(vm: *Vm, index: u24) VmTrapError!void {
+        if (index >= vm.program.strings.len) return VmTrapError.IllegalConstant;
+        const text = vm.program.strings[index];
+        // loadProgram checked it's valid UTF-8 and short enough.
+        const byte_len = @import("std").math.cast(u32, text.len) orelse return VmTrapError.IllegalConstant;
+
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        try vm.chargeWork(byte_len);
+        const ref = try vm.allocString(byte_len, string.countCodepoints(text));
+        @memcpy(try string.bytesMut(&vm.heap, ref), text);
+        try ops.push(.{ .string = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    /// `[a, b]` -> a new string, a followed by b. Costs a fuel per byte.
+    fn handleConcat(vm: *Vm) VmTrapError!void {
+        const frame = try vm.activeFrame();
+        var ops = try vm.frameOperands(frame);
+        const b = try popString(&ops);
+        const a = try popString(&ops);
+        // Popped, but still below vm.sp: the GC sees them while we allocate.
+        const a_len = try string.len(&vm.heap, a);
+        const b_len = try string.len(&vm.heap, b);
+        const a_bytes = (try string.bytes(&vm.heap, a)).len;
+        const b_bytes = (try string.bytes(&vm.heap, b)).len;
+        const total = @import("std").math.cast(u32, a_bytes + b_bytes) orelse return VmTrapError.HeapExhausted;
+        try vm.chargeWork(total);
+
+        const ref = try vm.allocString(total, a_len + b_len);
+        const out = try string.bytesMut(&vm.heap, ref);
+        // Read again after the allocation, which may have collected, and
+        // checked: a missed root would show up here as IllegalRef.
+        @memcpy(out[0..a_bytes], try string.bytesAfterAlloc(&vm.heap, a, a_bytes, ref));
+        @memcpy(out[a_bytes..], try string.bytesAfterAlloc(&vm.heap, b, b_bytes, ref));
+        try ops.push(.{ .string = ref });
+        vm.sp = frame.operand_base + ops.sp;
+    }
+
+    fn popString(ops: *OperandStack) VmTrapError!Ref {
+        return switch (try ops.pop()) {
+            .string => |ref| ref,
+            else => VmTrapError.TypeMismatch,
+        };
     }
 
     /// `[arr, idx]` -> `arr[idx]`.
@@ -1285,7 +1424,9 @@ pub const Vm = struct {
             .load_local => return try vm.handleLoadLocal(instr.unsig.imm),
             .store_local => return try vm.handleStoreLocal(instr.unsig.imm),
             .array_new => return try vm.handleArrayNew(instr.unsig.imm),
-            .array_len => return try vm.handleArrayLen(),
+            .len => return try vm.handleLen(),
+            .concat => return try vm.handleConcat(),
+            .push_string => return try vm.handlePushString(instr.unsig.imm),
             .array_get => return try vm.handleArrayGet(),
             .array_set => return try vm.handleArraySet(),
             .array_push => return try vm.handleArrayPush(),

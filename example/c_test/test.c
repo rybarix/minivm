@@ -75,6 +75,7 @@ static Buf fetch_module(const char *fetch_name) {
   put_u32(&b, 1); /* functions */
   put_u32(&b, 3); /* constants */
   put_u32(&b, ncode);
+  put_u32(&b, 0); /* strings */
   put_import(&b, fetch_name, 1, 1);
   put_import(&b, "app.add", 2, 1);
   /* entry_ip, arity, return_count, locals_count, max_operands, reserved */
@@ -99,6 +100,7 @@ static Buf identity_module(void) {
   put_u32(&b, 1); /* functions */
   put_u32(&b, 0); /* constants */
   put_u32(&b, 2); /* code */
+  put_u32(&b, 0); /* strings */
   put_u32(&b, 0), put_u8(&b, 1), put_u8(&b, 1), put_u16(&b, 1), put_u16(&b, 1), put_u16(&b, 0);
   put_u32(&b, ins(OP_LOAD_LOCAL, 0));
   put_u32(&b, ins(OP_RET, 0));
@@ -295,6 +297,24 @@ int main(void) {
   minivm_reset(vm);
   CHECK(minivm_run(vm, 0, &arg, 1) == MINIVM_READY); /* the reset emptied the heap */
   CHECK(strcmp(last_error(vm), "IllegalRef") == 0);
+
+  /* Strings: UTF-8 in, the same bytes out. */
+  const char *cafe = "caf\xc3\xa9"; /* café */
+  MiniVmValue text;
+  CHECK(minivm_string_new(vm, (const uint8_t *)cafe, 5, &text) == 0);
+  CHECK(text.tag == MINIVM_STRING);
+  CHECK(minivm_run(vm, 0, &text, 1) == MINIVM_FINISHED);
+  CHECK(minivm_result(vm, 0, &result) == 0);
+  const uint8_t *bytes = NULL;
+  uint32_t nbytes = 0;
+  CHECK(minivm_string_bytes(vm, (uint32_t)result.as.raw, &bytes, &nbytes) == 0);
+  CHECK(nbytes == 5 && memcmp(bytes, cafe, 5) == 0);
+  CHECK(strcmp(minivm_error_name(minivm_string_new(vm, (const uint8_t *)"caf\xe9", 4, &text)), "InvalidUtf8") == 0);
+  MiniVmValue not_a_string;
+  CHECK(minivm_array_new(vm, 0, &not_a_string) == 0);
+  CHECK(strcmp(minivm_error_name(minivm_string_bytes(vm, (uint32_t)not_a_string.as.raw, &bytes, &nbytes)), "IllegalRef") == 0);
+  CHECK(minivm_string_new(vm, NULL, 0, &text) == 0); /* the empty string */
+  minivm_reset(vm);
 
   /* The smallest region the program fits in: below it the load fails, and
    * at it the heap is too small for the guest's first array. */

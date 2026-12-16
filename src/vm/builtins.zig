@@ -19,6 +19,7 @@
 const std = @import("std");
 const internals = @import("./internals.zig");
 const array = @import("./array.zig");
+const string = @import("./string.zig");
 const Value = @import("./value.zig").Value;
 
 const Vm = internals.Vm;
@@ -37,6 +38,9 @@ pub const Builtin = struct {
 pub const all = [_]Builtin{
     .{ .name = "std.math.abs", .arity = 1, .return_count = 1, .func = mathAbs },
     .{ .name = "std.array.slice", .arity = 3, .return_count = 1, .func = arraySlice },
+    .{ .name = "std.string.slice", .arity = 3, .return_count = 1, .func = stringSlice },
+    .{ .name = "std.string.index_of", .arity = 2, .return_count = 1, .func = stringIndexOf },
+    .{ .name = "std.string.from_int", .arity = 1, .return_count = 1, .func = stringFromInt },
 };
 
 comptime {
@@ -95,6 +99,92 @@ fn arraySlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
         try array.push(&vm.heap, out, try array.get(&vm.heap, source, @intCast(i)));
     }
     results[0] = .{ .array = out };
+}
+
+/// `slice(s, start, end)`: a new string with code points start..end of s,
+/// with the same index rules as `std.array.slice`. Costs a fuel per byte
+/// copied, and for non-ASCII strings a fuel per byte walked to find `end`.
+fn stringSlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const source = try stringArg(args[0]);
+    const start_arg = try integerArg(args[1]);
+    const end_arg = try integerArg(args[2]);
+
+    const cp_len = try string.len(&vm.heap, source);
+    const text = try string.bytes(&vm.heap, source);
+    const start = clampIndex(start_arg, cp_len);
+    const end = @max(start, clampIndex(end_arg, cp_len));
+
+    const ascii = cp_len == text.len;
+    const end_byte = string.byteOffset(text, cp_len, end);
+    const start_byte = string.byteOffset(text, cp_len, start);
+    try vm.chargeWork(if (ascii) end_byte - start_byte else end_byte);
+
+    const n: u32 = @intCast(end_byte - start_byte);
+    // May collect: `source` is an argument, still on the stack.
+    const out = try vm.allocString(n, end - start);
+    const again = try string.bytesAfterAlloc(&vm.heap, source, text.len, out);
+    @memcpy(try string.bytesMut(&vm.heap, out), again[start_byte..end_byte]);
+    results[0] = .{ .string = out };
+}
+
+/// `index_of(s, needle)`: the code point index of needle's first occurrence
+/// in s, or -1. An empty needle is at 0. Costs a fuel per byte compared,
+/// so a search that compares a lot (n * m in the worst case) pays for it
+/// and runs out instead of running long.
+fn stringIndexOf(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const haystack_ref = try stringArg(args[0]);
+    const needle_ref = try stringArg(args[1]);
+    const haystack = try string.bytes(&vm.heap, haystack_ref);
+    const needle = try string.bytes(&vm.heap, needle_ref);
+
+    const found: ?usize = found: {
+        if (needle.len > haystack.len) break :found null;
+        for (0..haystack.len - needle.len + 1) |at| {
+            // One for looking at this position, plus the bytes that matched.
+            var matched: usize = 0;
+            while (matched < needle.len and haystack[at + matched] == needle[matched]) {
+                matched += 1;
+            }
+            try vm.chargeWork(1 + matched);
+            if (matched == needle.len) break :found at;
+        }
+        break :found null;
+    };
+
+    results[0] = .{
+        .integer = if (found) |at| blk: {
+            // Matches start on a code point: needle is valid UTF-8, so its
+            // first byte isn't a continuation byte.
+            const prefix = haystack[0..at];
+            if (try string.isAscii(&vm.heap, haystack_ref)) break :blk @intCast(at);
+            try vm.chargeWork(prefix.len);
+            break :blk string.countCodepoints(prefix);
+        } else -1,
+    };
+}
+
+/// `from_int(i)`: the decimal digits of i, like `String(i)` or `str(i)`.
+fn stringFromInt(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const i = try integerArg(args[0]);
+    var buf: [20]u8 = undefined; // "-9223372036854775808" is 20 bytes
+    const text = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
+    const out = try vm.allocString(@intCast(text.len), @intCast(text.len));
+    @memcpy(try string.bytesMut(&vm.heap, out), text);
+    results[0] = .{ .string = out };
+}
+
+fn stringArg(v: Value) VmTrapError!@import("./heap.zig").Ref {
+    return switch (v) {
+        .string => |ref| ref,
+        else => VmTrapError.TypeMismatch,
+    };
+}
+
+fn integerArg(v: Value) VmTrapError!i64 {
+    return switch (v) {
+        .integer => |i| i,
+        else => VmTrapError.TypeMismatch,
+    };
 }
 
 /// A slice index in 0..len: negative counts from the end, then clamped.

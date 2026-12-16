@@ -22,6 +22,7 @@ const sample: Program = .{
     .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 2, .return_count = 1 }},
     .constants = &.{ .{ .integer = 2 }, .{ .integer = 40 }, .{ .float = 0.5 }, .{ .boolean = true }, Value.nilValue() },
     .imports = &.{.{ .name = "host.f", .arity = 2, .return_count = 1 }},
+    .strings = &.{"h\u{e9}"},
 };
 
 fn hostAdd(_: ?*anyopaque, _: *Vm, args: []const Value, results: []Value) anyerror!internals.HostResult {
@@ -49,6 +50,8 @@ test "module round-trips a program, and the parsed program runs" {
         try t.expectEqual(want.return_count, got.return_count);
     }
     try t.expectEqual(0, p.imports[0].name.ptr[p.imports[0].name.len]); // 0-terminated for C
+    try t.expectEqual(sample.strings.len, p.strings.len);
+    for (sample.strings, p.strings) |want, got| try t.expectEqualStrings(want, got);
     for (sample.constants, p.constants) |want, got| try t.expect(want.equal(got) or (want == .nil and got == .nil));
 
     var stack: [8]Value = undefined;
@@ -66,7 +69,7 @@ test "module round-trips a program, and the parsed program runs" {
 test "module of an empty program is just the header" {
     const bytes = try module.encode(t.allocator, .{});
     defer t.allocator.free(bytes);
-    try t.expectEqual(24, bytes.len);
+    try t.expectEqual(28, bytes.len);
     var m = try module.parse(t.allocator, bytes);
     m.deinit(t.allocator);
 }
@@ -88,20 +91,26 @@ test "module rejects malformed bytes" {
     const good = try module.encode(t.allocator, sample);
     defer t.allocator.free(good);
 
-    // Offsets in `sample`'s encoding: header 24, the import 3 + 6 ("host.f"),
-    // the function 12, so the function's reserved u16 sits at 43 and the
-    // constants start at 45. The import's name length is at 26.
+    // Offsets in `sample`'s encoding: header 28, the import 3 + 6 ("host.f"),
+    // the function 12, so the function's reserved u16 sits at 47 and the
+    // constants start at 49. The import's name length is at 30. The five
+    // constants end at 129, where the string "hé" (4 + 3 bytes) starts.
     const TestCase = struct { name: []const u8, at: usize, byte: u8, expected: ModuleError };
     const cases = [_]TestCase{
         .{ .name = "bad magic", .at = 0, .byte = 'X', .expected = ModuleError.BadMagic },
         .{ .name = "newer version", .at = 4, .byte = 2, .expected = ModuleError.UnsupportedVersion },
         .{ .name = "header reserved", .at = 6, .byte = 1, .expected = ModuleError.ReservedNotZero },
-        .{ .name = "function reserved", .at = 43, .byte = 1, .expected = ModuleError.ReservedNotZero },
-        .{ .name = "constant tag no Value has", .at = 45, .byte = 99, .expected = ModuleError.InvalidConstant },
-        .{ .name = "constant reserved byte", .at = 46, .byte = 1, .expected = ModuleError.InvalidConstant },
-        .{ .name = "name longer than the module", .at = 26, .byte = 255, .expected = ModuleError.Truncated },
-        .{ .name = "name eats into the function", .at = 26, .byte = 7, .expected = ModuleError.Truncated },
-        .{ .name = "name leaves a byte over", .at = 26, .byte = 5, .expected = ModuleError.TrailingBytes },
+        .{ .name = "function reserved", .at = 47, .byte = 1, .expected = ModuleError.ReservedNotZero },
+        .{ .name = "constant tag no Value has", .at = 49, .byte = 99, .expected = ModuleError.InvalidConstant },
+        .{ .name = "constant reserved byte", .at = 50, .byte = 1, .expected = ModuleError.InvalidConstant },
+        .{ .name = "name longer than the module", .at = 30, .byte = 255, .expected = ModuleError.Truncated },
+        .{ .name = "name eats into the function", .at = 30, .byte = 7, .expected = ModuleError.Truncated },
+        // One byte short shifts everything after it, so the string's length
+        // is read from the wrong place and runs past the end.
+        .{ .name = "name one byte short", .at = 30, .byte = 5, .expected = ModuleError.Truncated },
+        .{ .name = "string longer than the module", .at = 129, .byte = 200, .expected = ModuleError.Truncated },
+        .{ .name = "string eats into the code", .at = 129, .byte = 4, .expected = ModuleError.Truncated },
+        .{ .name = "string leaves a byte over", .at = 129, .byte = 2, .expected = ModuleError.TrailingBytes },
         .{ .name = "more code than bytes", .at = 20, .byte = 5, .expected = ModuleError.Truncated },
         .{ .name = "less code than bytes", .at = 20, .byte = 3, .expected = ModuleError.TrailingBytes },
     };
@@ -123,13 +132,13 @@ test "module rejects malformed bytes" {
 }
 
 test "module with huge counts fails before allocating" {
-    // Counts of maxInt(u32) in a 24-byte input: rejected by the size check,
+    // Counts of maxInt(u32) in a 28-byte input: rejected by the size check,
     // so the failing allocator is never asked for anything.
-    var bytes: [24]u8 = undefined;
+    var bytes: [28]u8 = undefined;
     @memcpy(bytes[0..4], module.magic);
     std.mem.writeInt(u16, bytes[4..6], module.version, .little);
     std.mem.writeInt(u16, bytes[6..8], 0, .little);
-    for (0..4) |i| std.mem.writeInt(u32, bytes[8 + 4 * i ..][0..4], std.math.maxInt(u32), .little);
+    for (0..5) |i| std.mem.writeInt(u32, bytes[8 + 4 * i ..][0..4], std.math.maxInt(u32), .little);
 
     try t.expectError(ModuleError.Truncated, module.parse(t.failing_allocator, &bytes));
 }

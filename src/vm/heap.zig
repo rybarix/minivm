@@ -43,6 +43,8 @@ pub const Kind = enum(u8) {
     values,
     /// Space freed by the GC, reusable by `alloc`. Its payload is garbage.
     free,
+    /// A string: its lengths, then its UTF-8 bytes (string.zig).
+    string,
     _,
 };
 
@@ -163,7 +165,7 @@ pub const Heap = struct {
         if (h.len < header_len or h.len > heap.top - start or h.len % alignment != 0)
             return HeapError.IllegalRef;
         switch (h.kind) {
-            .array, .values, .free => {},
+            .array, .values, .free, .string => {},
             _ => return HeapError.IllegalRef,
         }
         switch (h.color) {

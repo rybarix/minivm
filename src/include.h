@@ -52,6 +52,7 @@ enum {
   MINIVM_FLOAT = 2,   /* as.number */
   MINIVM_BOOLEAN = 3, /* as.raw is 0 or 1 */
   MINIVM_ARRAY = 4,   /* as.raw is the array's handle, see the array API */
+  MINIVM_STRING = 5,  /* as.raw is the string's handle, see the string API */
 };
 
 typedef struct {
@@ -197,6 +198,20 @@ int32_t minivm_array_get(MiniVm *vm, uint32_t array, uint32_t index, MiniVmValue
 int32_t minivm_array_set(MiniVm *vm, uint32_t array, uint32_t index, const MiniVmValue *value);
 int32_t minivm_array_push(MiniVm *vm, uint32_t array, const MiniVmValue *value);
 int32_t minivm_array_pop(MiniVm *vm, uint32_t array, MiniVmValue *out);
+
+/*
+ * Strings: immutable UTF-8, passed as their handle (`as.raw` of a
+ * MINIVM_STRING value). Handles follow the same rules as array handles.
+ */
+
+/* A new string holding a copy of `bytes`. InvalidUtf8 unless they're valid
+ * UTF-8. bytes may be NULL when len is 0. Never collects garbage, like the
+ * array API. */
+int32_t minivm_string_new(MiniVm *vm, const uint8_t *bytes, uint32_t len, MiniVmValue *out);
+
+/* The string's bytes, inside the VM's buffer, not 0-terminated. Valid until
+ * the string could be collected: the next run, resume, reset or load. */
+int32_t minivm_string_bytes(MiniVm *vm, uint32_t string, const uint8_t **bytes, uint32_t *len);
 
 #ifdef __cplusplus
 }

@@ -11,11 +11,12 @@ const minivm = await loadMiniVm(wasmPath);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One function, no arguments, `returnCount` results. */
-function program(code, { constants = [], imports = [], locals = 0, maxOperands = 4, returnCount = 1 } = {}) {
+function program(code, { constants = [], imports = [], strings = [], locals = 0, maxOperands = 4, returnCount = 1 } = {}) {
   return encodeModule({
     code,
     constants,
     imports,
+    strings,
     functions: [{ entryIp: 0, arity: 0, returnCount, locals, maxOperands }],
   });
 }
@@ -156,7 +157,7 @@ test("values cross the boundary intact", async () => {
   // Nested arrays and every scalar, through a host round trip.
   const nested = [1, -2.5, true, null, [3, [4]], []];
   const vm2 = minivm.createVm({ host: { "app.make": () => nested, "app.identity": (a) => a } });
-  vm2.load(program([ins("call_import", 0), ins("call_import", 1), ins("array_len"), ins("ret")], {
+  vm2.load(program([ins("call_import", 0), ins("call_import", 1), ins("len"), ins("ret")], {
     imports: [{ name: "app.make", arity: 0, returnCount: 1 }, { name: "app.identity", arity: 1, returnCount: 1 }],
   }));
   assert.deepEqual(await vm2.run(), [6]);
@@ -283,7 +284,7 @@ test("arrays cross run as arguments and results", async () => {
         ins("array_new", 2), ins("store_local", 2),
         ins("load_local", 2), ins("load_local", 1), ins("array_push"),
         ins("load_local", 2), ins("load_local", 0), ins("array_push"),
-        ins("load_local", 2), ins("load_local", 0), ins("array_len"), ins("ret"),
+        ins("load_local", 2), ins("load_local", 0), ins("len"), ins("ret"),
       ],
       functions: [{ entryIp: 0, arity: 2, returnCount: 2, locals: 3, maxOperands: 3 }],
     }));
@@ -343,7 +344,7 @@ test("builtins need no host function and mix with host ones", async () => {
   vm.load(program(
     [
       ins("call_import", 0), ins("call_import", 1),
-      ins("call_import", 2), ins("push_const", 0), ins("push_const", 1), ins("call_import", 3), ins("array_len"),
+      ins("call_import", 2), ins("push_const", 0), ins("push_const", 1), ins("call_import", 3), ins("len"),
       ins("add"), ins("ret"),
     ],
     {
@@ -367,5 +368,59 @@ test("builtins need no host function and mix with host ones", async () => {
     returnCount: 0,
     imports: [{ name: "std.math.abs", arity: 2, returnCount: 1 }],
   })), (e) => e.code === "UnknownBuiltin");
+  vm.dispose();
+});
+
+test("strings cross the boundary as UTF-8", async () => {
+  // greet(name) = "héllo, " + name + "!" + app.suffix(name), and its length
+  const vm = minivm.createVm({ host: { "app.suffix": (name) => ` (${name.length})` } });
+  vm.load(encodeModule({
+    code: [
+      ins("push_string", 0), ins("load_local", 0), ins("concat"), ins("push_string", 1), ins("concat"),
+      ins("load_local", 0), ins("call_import", 0), ins("concat"),
+      ins("dup"), ins("len"), ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 2, locals: 1, maxOperands: 3 }],
+    imports: [{ name: "app.suffix", arity: 1, returnCount: 1 }],
+    strings: ["héllo, ", "!"],
+  }));
+  const [greeting, length] = await vm.run(0, ["wörld 😀"]);
+  assert.equal(greeting, "héllo, wörld 😀! (8)"); // the host saw .length 8: 😀 is 2 UTF-16 units
+  assert.equal(length, 19); // the guest counts code points: 😀 is 1
+  assert.equal(greeting.length, 20);
+
+  // Strings inside arrays, both ways.
+  const vm2 = minivm.createVm({ host: { "app.echo": (x) => x } });
+  vm2.load(encodeModule({
+    code: [ins("load_local", 0), ins("call_import", 0), ins("ret")],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 1, locals: 1, maxOperands: 1 }],
+    imports: [{ name: "app.echo", arity: 1, returnCount: 1 }],
+  }));
+  assert.deepEqual(await vm2.run(0, [["a", ["ü", ""], 1]]), [["a", ["ü", ""], 1]]);
+  vm.dispose();
+  vm2.dispose();
+});
+
+test("string builtins and comparisons", async () => {
+  // [std.string.index_of(s, "ö"), std.string.slice(s, -2, 99), s == "wörld 😀", from_int(-7)]
+  const vm = minivm.createVm();
+  vm.load(encodeModule({
+    code: [
+      ins("load_local", 0), ins("push_string", 0), ins("call_import", 0),
+      ins("load_local", 0), ins("push_const", 0), ins("push_const", 1), ins("call_import", 1),
+      ins("load_local", 0), ins("push_string", 1), ins("eq"),
+      ins("push_const", 2), ins("call_import", 2),
+      ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 4, locals: 1, maxOperands: 6 }],
+    constants: [-2, 99, -7],
+    imports: [
+      { name: "std.string.index_of", arity: 2, returnCount: 1 },
+      { name: "std.string.slice", arity: 3, returnCount: 1 },
+      { name: "std.string.from_int", arity: 1, returnCount: 1 },
+    ],
+    strings: ["ö", "wörld 😀"],
+  }));
+  assert.deepEqual(await vm.run(0, ["wörld 😀"]), [1, " 😀", true, "-7"]);
   vm.dispose();
 });

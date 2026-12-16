@@ -19,7 +19,7 @@ const ld2: Instruction = .{ .unsig = .{ .op = .load_local, .imm = 2 } };
 const call0: Instruction = .{ .unsig = .{ .op = .call_import, .imm = 0 } };
 const ret: Instruction = .{ .simple = .{ .op = .ret } };
 
-/// fn(args...) { return <import 0>(args...) }, for a 1 -> 1 or 3 -> 1 import.
+/// fn(args...) { return <import 0>(args...) }, for a 1, 2 or 3 -> 1 import.
 fn callProgram(comptime name: []const u8, comptime arity: u8) Program {
     const loads = [_]Instruction{ ld0, ld1, ld2 };
     return .{
@@ -190,4 +190,103 @@ test "run refuses a std. import bound to anything but its builtin" {
     vm.program = try internals.loadProgram(callProgram("app.abs", 1));
     tv.bindings[0] = Binding.forBuiltin("std.math.abs").?;
     try t.expectError(RunError.ImportMismatch, vm.run(0, &.{.{ .integer = -1 }}));
+}
+
+// --- std.string ---
+
+const string_slice_program = callProgram("std.string.slice", 3);
+const index_of_program = callProgram("std.string.index_of", 2);
+const from_int_program = callProgram("std.string.from_int", 1);
+
+test "builtin std.string.slice counts code points" {
+    const max = std.math.maxInt(i64);
+    const TestCase = struct { text: []const u8, start: i64, end: i64, expected: []const u8 };
+    const cases = [_]TestCase{
+        .{ .text = "hello", .start = 1, .end = 3, .expected = "el" },
+        .{ .text = "hello", .start = -3, .end = max, .expected = "llo" },
+        .{ .text = "hello", .start = 4, .end = 2, .expected = "" },
+        .{ .text = "a\u{e9}\u{1f600}b", .start = 1, .end = 3, .expected = "\u{e9}\u{1f600}" },
+        .{ .text = "a\u{e9}\u{1f600}b", .start = -1, .end = 4, .expected = "b" },
+        .{ .text = "a\u{e9}\u{1f600}b", .start = 2, .end = 2, .expected = "" },
+        .{ .text = "", .start = 0, .end = 1, .expected = "" },
+    };
+    for ([_]bool{ false, true }) |gc_stress| {
+        for (cases) |case| {
+            var tv: TestVm = .{};
+            const vm = try tv.init(string_slice_program, gc_stress);
+            const s = try vm.stringNew(case.text);
+            _ = try vm.stringNew("garbage, for a collection to free");
+            vm.run(0, &.{ .{ .string = s }, .{ .integer = case.start }, .{ .integer = case.end } }) catch |e| {
+                std.debug.print("slice({s}, {d}, {d})\n", .{ case.text, case.start, case.end });
+                return e;
+            };
+            const out = vm.results().?[0].string;
+            try t.expectEqualStrings(case.expected, try vm.stringBytes(out));
+            try t.expectEqual(std.unicode.utf8CountCodepoints(case.expected) catch unreachable, try @import("./string.zig").len(&vm.heap, out));
+        }
+    }
+}
+
+test "builtin std.string.index_of" {
+    const TestCase = struct { haystack: []const u8, needle: []const u8, expected: i64 };
+    const cases = [_]TestCase{
+        .{ .haystack = "hello", .needle = "ll", .expected = 2 },
+        .{ .haystack = "hello", .needle = "lo", .expected = 3 },
+        .{ .haystack = "hello", .needle = "hello!", .expected = -1 },
+        .{ .haystack = "hello", .needle = "x", .expected = -1 },
+        .{ .haystack = "hello", .needle = "", .expected = 0 },
+        .{ .haystack = "", .needle = "", .expected = 0 },
+        .{ .haystack = "caf\u{e9} \u{1f600}!", .needle = "!", .expected = 6 }, // code points, not byte 10
+        .{ .haystack = "aaab", .needle = "aab", .expected = 1 },
+    };
+    for (cases) |case| {
+        var tv: TestVm = .{};
+        const vm = try tv.init(index_of_program, false);
+        const h = try vm.stringNew(case.haystack);
+        const n = try vm.stringNew(case.needle);
+        try vm.run(0, &.{ .{ .string = h }, .{ .string = n } });
+        t.expectEqual(case.expected, vm.results().?[0].integer) catch |e| {
+            std.debug.print("index_of({s}, {s})\n", .{ case.haystack, case.needle });
+            return e;
+        };
+    }
+}
+
+test "builtin std.string.index_of pays for a slow search" {
+    // "aaaa...a" for "aa...ab": every position matches all but the last
+    // byte, so the search compares about n * m bytes, and the fuel says so.
+    const hay: [64]u8 = @splat('a');
+    const needle = [_]u8{'a'} ++ @as([30]u8, @splat('a')) ++ [_]u8{'b'};
+    var tv: TestVm = .{};
+    const vm = try tv.init(index_of_program, false);
+    const h = try vm.stringNew(&hay);
+    const n = try vm.stringNew(&needle);
+    vm.fuel = 4 + 33 * 32; // 33 positions, 1 + 31 each, plus the instructions
+    try vm.run(0, &.{ .{ .string = h }, .{ .string = n } });
+    try t.expectEqual(-1, vm.results().?[0].integer);
+    try t.expectEqual(0, vm.fuel);
+
+    vm.reset();
+    const h2 = try vm.stringNew(&hay);
+    const n2 = try vm.stringNew(&needle);
+    vm.fuel = 1000; // not enough: stops partway with OutOfFuel
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{ .{ .string = h2 }, .{ .string = n2 } }));
+}
+
+test "builtin std.string.from_int" {
+    const cases = [_]struct { i: i64, expected: []const u8 }{
+        .{ .i = 0, .expected = "0" },
+        .{ .i = -42, .expected = "-42" },
+        .{ .i = std.math.maxInt(i64), .expected = "9223372036854775807" },
+        .{ .i = std.math.minInt(i64), .expected = "-9223372036854775808" },
+    };
+    for (cases) |case| {
+        var tv: TestVm = .{};
+        const vm = try tv.init(from_int_program, true);
+        try vm.run(0, &.{.{ .integer = case.i }});
+        try t.expectEqualStrings(case.expected, try vm.stringBytes(vm.results().?[0].string));
+    }
+    var tv: TestVm = .{};
+    const vm = try tv.init(from_int_program, false);
+    try t.expectError(VmTrapError.TypeMismatch, vm.run(0, &.{.{ .float = 1 }}));
 }

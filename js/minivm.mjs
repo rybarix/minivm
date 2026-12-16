@@ -14,12 +14,13 @@
 //
 // Values: null/undefined are nil, booleans are booleans, integers (numbers
 // with no fraction, or BigInts) are integers, other numbers are floats
-// (`{ float: 2 }` forces a float). Arrays are copied in and out. Guest
+// (`{ float: 2 }` forces a float), strings are strings (as UTF-8, so a lone
+// surrogate becomes U+FFFD). Arrays and strings are copied in and out. Guest
 // integers come back as numbers, or as BigInts beyond 2^53.
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
-const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4 };
+const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5 };
 const STATES = ["ready", "running", "suspended", "finished", "trapped"];
 const HOST_RETURNED = 0;
 const HOST_SUSPENDED = 1;
@@ -41,8 +42,8 @@ export const opcodes = {
   band: 0x07, bor: 0x08, bxor: 0x09, goto: 0x0a, if_false_goto: 0x0b, call: 0x0c,
   ret: 0x0d, push_const: 0x0e, load_local: 0x0f, store_local: 0x10, eq: 0x11,
   ne: 0x12, lt: 0x13, le: 0x14, gt: 0x15, ge: 0x16, array_new: 0x17,
-  array_len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
-  array_pop: 0x1c, dup: 0x1d, drop: 0x1e, call_import: 0x20,
+  len: 0x18, array_get: 0x19, array_set: 0x1a, array_push: 0x1b,
+  array_pop: 0x1c, dup: 0x1d, drop: 0x1e, concat: 0x1f, call_import: 0x20, push_string: 0x21,
 };
 
 /** Fuel as a u64 BigInt. Infinity means no limit. */
@@ -84,14 +85,17 @@ export class MiniVmError extends Error {
  * functions: { entryIp, arity, returnCount, locals, maxOperands }
  * imports:   { name, arity, returnCount }, name like "app.fetch"
  * constants: null, booleans, integers, floats
+ * strings:   JS strings, for push_string
  * code:      numbers from `ins` */
-export function encodeModule({ code = [], functions = [], constants = [], imports = [] }) {
+export function encodeModule({ code = [], functions = [], constants = [], imports = [], strings = [] }) {
   const names = imports.map((i) => new TextEncoder().encode(i.name));
   for (const n of names) {
     if (n.length > 255) throw new RangeError("import names are at most 255 bytes");
   }
   const namesLen = names.reduce((sum, n) => sum + n.length, 0);
-  const len = 24 + imports.length * 3 + namesLen + functions.length * 12 + constants.length * SLOT + code.length * 4;
+  const texts = strings.map((s) => new TextEncoder().encode(s));
+  const textsLen = texts.reduce((sum, t) => sum + 4 + t.length, 0);
+  const len = 28 + imports.length * 3 + namesLen + functions.length * 12 + constants.length * SLOT + textsLen + code.length * 4;
   const bytes = new Uint8Array(len);
   const dv = new DataView(bytes.buffer);
   let at = 0;
@@ -107,6 +111,7 @@ export function encodeModule({ code = [], functions = [], constants = [], import
   u32(functions.length);
   u32(constants.length);
   u32(code.length);
+  u32(strings.length);
   imports.forEach((i, k) => {
     u8(i.arity); u8(i.returnCount); u8(names[k].length);
     bytes.set(names[k], at);
@@ -122,6 +127,11 @@ export function encodeModule({ code = [], functions = [], constants = [], import
     at += 7;
     dv.setBigUint64(at, bits, true);
     at += 8;
+  }
+  for (const t of texts) {
+    u32(t.length);
+    bytes.set(t, at);
+    at += t.length;
   }
   for (const i of code) u32(i);
   return bytes;
@@ -463,8 +473,24 @@ class MiniVm {
     slots.forEach(({ tag, bits }, i) => this.writeSlot(ptr + i * SLOT, tag, bits));
   }
 
-  /** A JS value as a guest value. Arrays are built in the guest heap. */
+  /** A JS string as a new guest string. */
+  stringToGuest(text) {
+    const bytes = new TextEncoder().encode(text);
+    const len = Math.max(bytes.length, 1);
+    const p = this.rt.alloc(len);
+    try {
+      this.rt.u8().set(bytes, p);
+      this.check(this.x.minivm_string_new(this.ptr, p, bytes.length, this.tmp));
+    } finally {
+      this.x.minivm_free(p, len);
+    }
+    return { tag: TAG.string, bits: this.rt.dv().getBigUint64(this.tmp + 8, true) };
+  }
+
+  /** A JS value as a guest value. Arrays and strings are built in the
+   * guest heap. */
   toGuest(v, seen) {
+    if (typeof v === "string") return this.stringToGuest(v);
     const s = scalarBits(v);
     if (s.tag !== TAG.array) return s;
     if (seen.has(v)) throw new TypeError("cyclic arrays can't be copied into the guest");
@@ -492,6 +518,12 @@ class MiniVm {
       case TAG.integer: {
         const i = dv.getBigInt64(ptr + 8, true);
         return i >= BigInt(Number.MIN_SAFE_INTEGER) && i <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(i) : i;
+      }
+      case TAG.string: {
+        this.check(this.x.minivm_string_bytes(this.ptr, Number(bits), this.tmp, this.tmp + 4));
+        const dv2 = this.rt.dv();
+        const at = dv2.getUint32(this.tmp, true);
+        return new TextDecoder().decode(this.rt.u8().subarray(at, at + dv2.getUint32(this.tmp + 4, true)));
       }
       case TAG.array: {
         const handle = Number(bits);

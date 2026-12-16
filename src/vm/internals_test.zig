@@ -860,7 +860,7 @@ test "vm comparisons" {
 
 // --- arrays ---
 
-const array_len: Instruction = .{ .simple = .{ .op = .array_len } };
+const length: Instruction = .{ .simple = .{ .op = .len } };
 const array_get: Instruction = .{ .simple = .{ .op = .array_get } };
 const array_set: Instruction = .{ .simple = .{ .op = .array_set } };
 const array_push: Instruction = .{ .simple = .{ .op = .array_push } };
@@ -870,7 +870,7 @@ fn arrayNew(capacity: u24) Instruction {
     return .{ .unsig = .{ .op = .array_new, .imm = capacity } };
 }
 
-test "vm array_new and array_len" {
+test "vm array_new and length" {
     const eq: Instruction = .{ .simple = .{ .op = .eq } };
 
     // 1 local, room for 2 operands, 1 result.
@@ -882,12 +882,12 @@ test "vm array_new and array_len" {
     const cases = [_]TestCase{
         .{
             .name = "a new array is empty",
-            .code = &.{ arrayNew(0), array_len, ret },
+            .code = &.{ arrayNew(0), length, ret },
             .expected = .{ .integer = 0 },
         },
         .{
             .name = "capacity is room, not length",
-            .code = &.{ arrayNew(5), array_len, ret },
+            .code = &.{ arrayNew(5), length, ret },
             .expected = .{ .integer = 0 },
         },
         .{
@@ -912,7 +912,7 @@ test "vm array_new and array_len" {
     }
 }
 
-test "vm array_new and array_len traps" {
+test "vm array_new and length traps" {
     const TestCase = struct {
         name: []const u8,
         code: []const Instruction,
@@ -926,7 +926,7 @@ test "vm array_new and array_len traps" {
         },
         .{
             .name = "length of a non-array",
-            .code = &.{ k0, array_len },
+            .code = &.{ k0, length },
             .expected = VmTrapError.TypeMismatch,
         },
     };
@@ -962,7 +962,7 @@ test "vm arrays cross run as arguments and results" {
         var frames: [4]Frame = undefined;
         var memory: [512]u8 align(heap_mod.alignment) = undefined;
         var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .gc_stress = gc_stress, .program = try loadProgram(.{
-            .code = &.{ arrayNew(2), st1, ld1, ld0, array_len, array_push, ld1, ld0, array_push, ld1, ret },
+            .code = &.{ arrayNew(2), st1, ld1, ld0, length, array_push, ld1, ld0, array_push, ld1, ret },
             .functions = &.{
                 .{ .entry_ip = 0, .arity = 1, .locals_count = 2, .max_operands = 3, .return_count = 1 },
             },
@@ -1011,7 +1011,7 @@ test "vm array get, set, push and pop" {
     const cases = [_]TestCase{
         .{
             .name = "push appends in order",
-            .code = &(two_elements ++ [_]Instruction{ ld0, k2, array_get, ld0, k3, array_get, ld0, array_len, ret }),
+            .code = &(two_elements ++ [_]Instruction{ ld0, k2, array_get, ld0, k3, array_get, ld0, length, ret }),
             .expected = &.{ .{ .integer = 10 }, .{ .integer = 20 }, .{ .integer = 2 } },
         },
         .{
@@ -1021,14 +1021,14 @@ test "vm array get, set, push and pop" {
         },
         .{
             .name = "pop removes the last element",
-            .code = &(two_elements ++ [_]Instruction{ ld0, array_pop, ld0, array_len, ret }),
+            .code = &(two_elements ++ [_]Instruction{ ld0, array_pop, ld0, length, ret }),
             .expected = &.{ .{ .integer = 20 }, .{ .integer = 1 } },
         },
         .{
             .name = "push a fresh array, then read it back",
             // The new array exists only as an operand while array_push
             // runs: it must stay rooted through a collection there.
-            .code = &(two_elements ++ [_]Instruction{ ld0, arrayNew(0), array_push, ld0, array_pop, array_len, ret }),
+            .code = &(two_elements ++ [_]Instruction{ ld0, arrayNew(0), array_push, ld0, array_pop, length, ret }),
             .expected = &.{.{ .integer = 0 }},
         },
         .{
@@ -1232,7 +1232,7 @@ test "gc can't free live data: a heap full of it still traps" {
 
 test "gc in stress mode collects before every allocating instruction" {
     // a = []; a.push(1); a.push(2); return len(a)  -- 3 allocating instructions
-    const code = [_]Instruction{ arrayNew(0), st0, ld0, k0, array_push, ld0, k0, array_push, ld0, array_len, ret };
+    const code = [_]Instruction{ arrayNew(0), st0, ld0, k0, array_push, ld0, k0, array_push, ld0, length, ret };
     const program: Program = .{
         .code = &code,
         .functions = &.{

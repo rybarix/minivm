@@ -135,6 +135,7 @@ const error_names = [_][:0]const u8{
     "InvalidFunction",
     "InvalidImport",
     "UnknownBuiltin",
+    "InvalidUtf8",
     // calls rejected before anything ran
     "NotReady",
     "NotSuspended",
@@ -167,7 +168,7 @@ const error_names = [_][:0]const u8{
 
 /// Every error the API can report. The build fails if one has no code.
 const ApiError = module_mod.ModuleError || internals.LoadError || internals.RunError ||
-    api.vm.value.SlotError || @import("vm/array.zig").ArrayError;
+    api.vm.value.SlotError || @import("vm/array.zig").ArrayError || @import("vm/string.zig").StringError;
 
 comptime {
     @setEvalBranchQuota(100_000);
@@ -524,6 +525,28 @@ fn arrayPush(inst: *Instance, array: u32, slot: Slot) ApiError!void {
 export fn minivm_array_pop(inst: *Instance, array: u32, out: *Slot) i32 {
     const value = inst.vm.arrayPop(Ref.toRef(array)) catch |err| return report(inst, err);
     out.* = Slot.encode(value);
+    return report(inst, {});
+}
+
+// --- host API: strings ---
+
+/// A new string holding a copy of `bytes`, which must be valid UTF-8
+/// (InvalidUtf8 otherwise). `bytes` may be NULL when `len` is 0.
+export fn minivm_string_new(inst: *Instance, bytes: ?[*]const u8, len: u32, out: *Slot) i32 {
+    if (bytes == null and len != 0) return report(inst, error.IllegalRef);
+    const text: []const u8 = if (bytes) |b| b[0..len] else &.{};
+    const ref = inst.vm.stringNew(text) catch |err| return report(inst, err);
+    out.* = Slot.encode(.{ .string = ref });
+    return report(inst, {});
+}
+
+/// The string's UTF-8 bytes: a pointer into the heap, valid until the
+/// string could be collected (the next run, resume, reset or load). Not
+/// 0-terminated.
+export fn minivm_string_bytes(inst: *Instance, string: u32, bytes: *[*]const u8, len: *u32) i32 {
+    const text = inst.vm.stringBytes(Ref.toRef(string)) catch |err| return report(inst, err);
+    bytes.* = text.ptr;
+    len.* = @intCast(text.len);
     return report(inst, {});
 }
 

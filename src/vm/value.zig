@@ -9,6 +9,7 @@ pub const ValueTag = enum(u8) {
     float,
     boolean,
     array,
+    string,
 };
 
 pub const Value = union(ValueTag) {
@@ -17,6 +18,8 @@ pub const Value = union(ValueTag) {
     float: f64,
     boolean: bool,
     array: Ref,
+    /// Immutable UTF-8 text (string.zig).
+    string: Ref,
 
     pub fn nilValue() Value {
         return .{ .nil = {} };
@@ -42,6 +45,12 @@ pub const Value = union(ValueTag) {
                 .array => |b| a.eql(b),
                 else => false,
             },
+            // Identity too, since this can't read the heap. The VM's `eq`
+            // compares strings by content.
+            .string => |a| switch (rhs) {
+                .string => |b| a.eql(b),
+                else => false,
+            },
         };
     }
 };
@@ -60,7 +69,7 @@ pub const SlotError = error{
 pub const Slot = extern struct {
     /// Non-exhaustive: any byte is a valid Tag; unknown ones are rejected
     /// in `decode`.
-    pub const Tag = enum(u8) { nil, integer, float, boolean, array, _ };
+    pub const Tag = enum(u8) { nil, integer, float, boolean, array, string, _ };
 
     tag: Tag,
     _reserved: [7]u8 = @splat(0),
@@ -82,6 +91,7 @@ pub const Slot = extern struct {
             .float => |f| .{ .tag = .float, .as = .{ .float = f } },
             .boolean => |b| .{ .tag = .boolean, .as = .{ .raw = @intFromBool(b) } },
             .array => |r| .{ .tag = .array, .as = .{ .raw = r.offset() } },
+            .string => |r| .{ .tag = .string, .as = .{ .raw = r.offset() } },
         };
     }
 
@@ -97,6 +107,8 @@ pub const Slot = extern struct {
                 else => SlotError.IllegalRef,
             },
             .array => .{ .array = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
+                return SlotError.IllegalRef) },
+            .string => .{ .string = Ref.toRef(std.math.cast(u32, slot.as.raw) orelse
                 return SlotError.IllegalRef) },
             _ => SlotError.IllegalRef,
         };

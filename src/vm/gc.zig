@@ -96,7 +96,7 @@ fn shade(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
 
 fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
     switch (value) {
-        .array => |ref| try shade(heap, wl, ref),
+        .array, .string => |ref| try shade(heap, wl, ref),
         .nil, .integer, .float, .boolean => {},
     }
 }
@@ -123,6 +123,8 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
             }
         },
         // Nothing points into free space.
+        // Bytes only: nothing to trace.
+        .string => {},
         .free, _ => return GcError.IllegalRef,
     }
     h.color = .black;

@@ -19,4 +19,6 @@ test {
     _ = @import("module_test.zig");
     _ = @import("builtins.zig");
     _ = @import("builtins_test.zig");
+    _ = @import("string.zig");
+    _ = @import("string_test.zig");
 }
