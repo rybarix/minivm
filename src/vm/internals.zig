@@ -979,9 +979,15 @@ pub const Vm = struct {
 
     /// Collects garbage on a READY or FINISHED VM. Pins and a finished
     /// run's results survive, every other ref the host holds is dead.
+    /// Costs no fuel. A failure means a corrupt heap: the VM traps, as it
+    /// would in a run, since a half-marked heap would free live objects.
     pub fn collect(vm: *Vm) RunError!void {
         if (vm.state != .ready and vm.state != .finished) return RunError.NotReady;
-        try vm.collectNow();
+        vm.collectNow() catch |err| {
+            vm.state = .trapped;
+            vm.trap_ip = 0;
+            return err;
+        };
     }
 
     /// A new empty array with room for `capacity` elements.
