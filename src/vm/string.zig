@@ -89,7 +89,8 @@ pub fn bytesMut(heap: *const Heap, ref: Ref) HeapError![]u8 {
 /// The bytes of string `ref`, which a caller measured as `byte_len` before
 /// allocating `out`, read again for copying into `out`. Any change means a
 /// VM bug (a source the GC freed, its block reused, maybe as `out` itself):
-/// IllegalRef, instead of a copy with mismatched or overlapping slices.
+/// IllegalRef, instead of a copy with mismatched slices. A forged ref into
+/// the middle of `out` isn't caught here, so callers copy with @memmove.
 pub fn bytesAfterAlloc(heap: *const Heap, ref: Ref, byte_len: usize, out: Ref) HeapError![]const u8 {
     if (ref.eql(out)) return HeapError.IllegalRef;
     const text = try bytes(heap, ref);

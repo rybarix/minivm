@@ -77,18 +77,19 @@ pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
     const obj = try object(heap, ref);
 
     if (obj.len == obj.cap) {
-        // Checked before allocating, against the current top: the old
-        // storage then ends at or below where the new block starts, so the
-        // copy can't alias. Checked after, a corrupted storage ref could
-        // name the new block itself. The alloc only writes above the old
-        // top, so `obj` and `old_slots` stay valid across it.
+        // Checked before allocating: checked after, a corrupted storage ref
+        // could name the new block itself. The alloc writes only into free
+        // space, so `obj` and `old_slots` stay valid across it. A real
+        // array's storage never overlaps the new block, but the copy is a
+        // move anyway: refs are checked at block granularity only (see
+        // `Heap.header`), so a forged layout could make them overlap.
         const old_slots = try slots(heap, obj);
         const new_cap: u64 = if (obj.cap == 0) first_capacity else @as(u64, obj.cap) * 2;
         const storage = try allocStorage(heap, std.math.cast(u32, new_cap) orelse
             return ArrayError.HeapExhausted);
 
         const new_slots = try storageSlots(heap, storage.offset(), @intCast(new_cap));
-        @memcpy(new_slots[0..obj.len], old_slots[0..obj.len]);
+        @memmove(new_slots[0..obj.len], old_slots[0..obj.len]);
         obj.storage = storage.offset();
         obj.cap = @intCast(new_cap);
     }

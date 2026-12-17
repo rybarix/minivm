@@ -126,7 +126,7 @@ fn stringSlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void 
     // May collect: `source` is an argument, still on the stack.
     const out = try vm.allocString(n, end - start);
     const again = try string.bytesAfterAlloc(&vm.heap, source, text.len, out);
-    @memcpy(try string.bytesMut(&vm.heap, out), again[start_byte..end_byte]);
+    @memmove(try string.bytesMut(&vm.heap, out), again[start_byte..end_byte]);
     results[0] = .{ .string = out };
 }
 

@@ -953,8 +953,12 @@ pub const Vm = struct {
     // garbage. Between runs, `collect` frees it.
     //
     // A ref the host keeps across runs must be pinned, or the GC frees its
-    // object, and the ref may later point at a different object. That's a
-    // wrong value, never a bad memory access.
+    // object, and the ref may later point at a different object, or into
+    // the middle of one. `Heap.header` can't tell a block start from bytes
+    // inside a block, so in a guest string the guest controls, it can read
+    // as a forged header. Accesses still stay inside the heap buffer, but
+    // what such a ref reads and writes is up to the guest. Pin, or drop
+    // refs at the next run.
 
     /// Keeps the heap value `value` alive until `unpin`, across runs and
     /// collections (not resets). Returns its pin's handle. Works in any state,
@@ -1478,8 +1482,8 @@ pub const Vm = struct {
         const out = try string.bytesMut(&vm.heap, ref);
         // Read again after the allocation, which may have collected, and
         // checked: a missed root would show up here as IllegalRef.
-        @memcpy(out[0..a_bytes], try string.bytesAfterAlloc(&vm.heap, a, a_bytes, ref));
-        @memcpy(out[a_bytes..], try string.bytesAfterAlloc(&vm.heap, b, b_bytes, ref));
+        @memmove(out[0..a_bytes], try string.bytesAfterAlloc(&vm.heap, a, a_bytes, ref));
+        @memmove(out[a_bytes..], try string.bytesAfterAlloc(&vm.heap, b, b_bytes, ref));
         try ops.push(.{ .string = ref });
         vm.sp = frame.operand_base + ops.sp;
     }
