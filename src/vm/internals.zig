@@ -2113,34 +2113,3 @@ fn destroyTestVm(vm: *Vm) void {
     const allocator = @import("std").heap.page_allocator;
     allocator.destroy(vm);
 }
-
-// module for jumps
-// if not false goto (conditional jmp)
-
-pub fn handleJump(vm: *Vm, relative_offset: i16) VmTrapError!void {
-    const code_len = vm.program.code.len;
-
-    if (vm.ip > code_len) {
-        return error.IllegalJump;
-    }
-
-    const target: usize = if (relative_offset < 0) b: {
-        const offset: usize = @intCast(-@as(i32, relative_offset));
-
-        if (offset > vm.ip) {
-            return error.IllegalJump;
-        }
-
-        break :b vm.ip - offset;
-    } else b: {
-        const offset: usize = @intCast(relative_offset);
-
-        if (offset > code_len - vm.ip) {
-            return error.IllegalJump;
-        }
-
-        break :b vm.ip + offset;
-    };
-
-    vm.ip = target;
-}
