@@ -533,9 +533,10 @@ class MiniVm {
       throw new MiniVmTrap(name, u32(this.x.minivm_trap_ip(this.ptr)), this.hostError);
     }
     const results = [];
+    const copies = new Map(); // shared, or 255 results could copy one string 255 times
     for (let i = 0; i < this.x.minivm_result_count(this.ptr); i++) {
       this.check(this.x.minivm_result(this.ptr, i, this.tmp));
-      results.push(this.readValue(this.tmp, new Map()));
+      results.push(this.readValue(this.tmp, copies));
     }
     return results;
   }
@@ -555,7 +556,8 @@ class MiniVm {
     try {
       const fn = this.host[index]; // run checked that there is one
       const args = [];
-      for (let i = 0; i < nargs; i++) args.push(this.readValue(argsPtr + i * SLOT, new Map()));
+      const copies = new Map();
+      for (let i = 0; i < nargs; i++) args.push(this.readValue(argsPtr + i * SLOT, copies));
       const out = fn(...args);
       if (typeof out?.then === "function") {
         this.pending = { promise: out, nresults };
@@ -659,7 +661,10 @@ class MiniVm {
     return this.fromGuest(dv.getUint8(ptr), dv.getBigUint64(ptr + 8, true), copies);
   }
 
-  /** A guest value, as its tag and 64-bit payload, as a JS value. */
+  /** A guest value, as its tag and 64-bit payload, as a JS value. `copies`
+   * maps each heap value copied so far to its copy, so a value the guest
+   * refers to many times is copied once: the output stays proportional to
+   * the guest's heap. */
   fromGuest(tag, bits, copies) {
     switch (tag) {
       case TAG.nil: return null;
@@ -711,10 +716,15 @@ class MiniVm {
         // A box only closures use: JS has nothing to do with it.
         throw new TypeError("a guest cell can't leave the VM");
       case TAG.string: {
-        this.check(this.x.minivm_string_bytes(this.ptr, Number(bits), this.tmp, this.tmp + 4));
+        // Strings are immutable, so one decoded copy serves every reference.
+        const handle = Number(bits);
+        if (copies.has(handle)) return copies.get(handle);
+        this.check(this.x.minivm_string_bytes(this.ptr, handle, this.tmp, this.tmp + 4));
         const dv2 = this.rt.dv();
         const at = dv2.getUint32(this.tmp, true);
-        return new TextDecoder().decode(this.rt.u8().subarray(at, at + dv2.getUint32(this.tmp + 4, true)));
+        const out = new TextDecoder().decode(this.rt.u8().subarray(at, at + dv2.getUint32(this.tmp + 4, true)));
+        copies.set(handle, out);
+        return out;
       }
       case TAG.array: {
         const handle = Number(bits);

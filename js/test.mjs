@@ -722,3 +722,31 @@ test("arguments built by the host collect old garbage when the heap is full", as
   assert.ok(vm.gcRuns > 0);
   vm.dispose();
 });
+
+test("a string the guest refers to many times is copied out once", async () => {
+  // push_string makes a new string each time, so share it through a local.
+  const vm = minivm.createVm({ memory: 1 << 20 });
+  const shared = encodeModule({
+    code: [
+      ins("push_string", 0), ins("store_local", 2),
+      ins("array_new", 0), ins("store_local", 0), ins("push_const", 0), ins("store_local", 1),
+      ins("load_local", 1), ins("push_const", 1), ins("lt"), ins("if_false_goto", 8),
+      ins("load_local", 0), ins("load_local", 2), ins("array_push"),
+      ins("load_local", 1), ins("push_const", 2), ins("add"), ins("store_local", 1), ins("goto", -12),
+      ins("load_local", 0), ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 3, maxOperands: 3 }],
+    constants: [0, 2000, 1],
+    strings: ["x".repeat(100_000)],
+  });
+  vm.load(shared);
+  const before = process.memoryUsage();
+  const [out] = await vm.run();
+  const after = process.memoryUsage();
+  assert.equal(out.length, 2000);
+  assert.ok(out.every((s) => s.length === 100_000));
+  // 2000 copies would be about 200 MB. One is 100 KB.
+  const grew = (after.heapUsed + after.external) - (before.heapUsed + before.external);
+  assert.ok(grew < 50 * 2 ** 20, `JS memory grew ${grew} bytes`);
+  vm.dispose();
+});
