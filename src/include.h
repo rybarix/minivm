@@ -98,8 +98,9 @@ int32_t minivm_load(MiniVm *vm, const uint8_t *bytes, size_t len);
 uint32_t minivm_heap_size(const MiniVm *vm);
 
 /* Back to MINIVM_READY with an empty heap and no pins, keeping program and
- * fuel. Needed before running again after a trap. */
-void minivm_reset(MiniVm *vm);
+ * fuel. Needed before running again after a trap. Returns an error code:
+ * NotReady from inside a host function, where the run is still going. */
+int32_t minivm_reset(MiniVm *vm);
 
 int32_t minivm_state(const MiniVm *vm);
 int32_t minivm_error(const MiniVm *vm);

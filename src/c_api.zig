@@ -315,9 +315,11 @@ fn wasmFree(ptr: [*]u8, len: usize) callconv(.c) void {
     std.heap.wasm_allocator.free(ptr[0..len]);
 }
 
-export fn minivm_reset(inst: *Instance) void {
+/// Refused from inside a host function: the run is still on the stack.
+export fn minivm_reset(inst: *Instance) i32 {
+    if (inst.vm.state == .running) return report(inst, error.NotReady);
     inst.vm.reset();
-    inst.last_error = 0;
+    return report(inst, {});
 }
 
 /// Sets the function the guest's host calls go to. NULL: none (in a

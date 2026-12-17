@@ -149,6 +149,7 @@ typedef struct {
   int fail;     /* answer every call with MINIVM_HOST_FAILED */
   uint64_t add_cost; /* fuel add charges */
   MiniVmValue request;
+  const char *reset_error; /* what minivm_reset said from inside add */
 } Host;
 
 /* After a load: look up each import by name. 0 if one has no function. */
@@ -180,6 +181,7 @@ static int32_t dispatch(void *ctx, MiniVm *vm, uint32_t index,
   case FN_ADD: /* add(a, b) */
     if (nargs != 2 || nresults != 1) return MINIVM_HOST_FAILED;
     minivm_charge_fuel(vm, host->add_cost); /* out of fuel: the run traps next */
+    host->reset_error = minivm_error_name(minivm_reset(vm)); /* refused: the run is still going */
     results[0].tag = MINIVM_INTEGER;
     results[0].as.integer = args[0].as.integer + args[1].as.integer;
     return MINIVM_HOST_RETURNED;
@@ -238,6 +240,7 @@ int main(void) {
   CHECK(minivm_result(vm, 0, &result) == 0);
   CHECK(result.tag == MINIVM_INTEGER && result.as.integer == 107);
   printf("fetch + add through the host: %lld\n", (long long)result.as.integer);
+  CHECK(host.reset_error != NULL && strcmp(host.reset_error, "NotReady") == 0);
 
   /* Rejected calls change nothing and say why. */
   CHECK(minivm_run(vm, 99, NULL, 0) == MINIVM_FINISHED);
