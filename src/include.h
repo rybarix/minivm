@@ -43,6 +43,7 @@ typedef struct {
   uint32_t stack_size;       /* Values for locals and operands (1024) */
   uint32_t frame_count;      /* call depth (256) */
   uint32_t gc_worklist_size; /* GC worklist entries (256), any size works */
+  uint32_t pin_count;        /* values the host can pin at once (64), see minivm_pin */
 } MiniVmConfig;
 
 /* A guest value, 16 bytes. `tag` says how to read `as`. */
@@ -70,10 +71,10 @@ typedef struct {
 
 /* VM states, as minivm_run, minivm_resume and minivm_state return them. */
 enum {
-  MINIVM_READY = 0,     /* loaded or reset, waiting for minivm_run */
+  MINIVM_READY = 0,     /* loaded or reset, waiting for a run */
   MINIVM_RUNNING = 1,   /* only seen from inside a host function */
   MINIVM_SUSPENDED = 2, /* waiting for minivm_resume or minivm_abort_host_call */
-  MINIVM_FINISHED = 3,  /* results are ready */
+  MINIVM_FINISHED = 3,  /* results are ready, and the next run can start */
   MINIVM_TRAPPED = 4,   /* the guest trapped, see minivm_error and minivm_trap_ip */
 };
 
@@ -96,19 +97,27 @@ int32_t minivm_load(MiniVm *vm, const uint8_t *bytes, size_t len);
 /* Bytes of heap left by the loaded program (the whole region if none). */
 uint32_t minivm_heap_size(const MiniVm *vm);
 
-/* Back to MINIVM_READY with an empty heap, keeping program and fuel. Needed
- * before running again after a run finished or trapped. */
+/* Back to MINIVM_READY with an empty heap and no pins, keeping program and
+ * fuel. Needed before running again after a trap. */
 void minivm_reset(MiniVm *vm);
 
 int32_t minivm_state(const MiniVm *vm);
 int32_t minivm_error(const MiniVm *vm);
 const char *minivm_error_name(int32_t code); /* "" for 0 */
 
-/* Runs function `entry`. args may be NULL when nargs is 0. An array
- * argument is one built with the array API while the VM is MINIVM_READY,
- * since minivm_reset empties the heap. Returns the state afterwards, or the
- * unchanged state when the call was rejected (see minivm_error). */
+/* Runs function `entry`, from MINIVM_READY or MINIVM_FINISHED. args may be
+ * NULL when nargs is 0. Runs share one heap until a reset, so a run can
+ * use what earlier runs built. A heap argument must be live: built with the
+ * host API since the last run, or pinned (see minivm_pin). Returns the state
+ * afterwards, or the unchanged state when the call was rejected (see
+ * minivm_error). */
 int32_t minivm_run(MiniVm *vm, uint32_t entry, const MiniVmValue *args, uint32_t nargs);
+
+/* Calls a guest closure, like minivm_run calls a function: the closure the
+ * guest returned or passed to a host function, pinned since. Its function
+ * gets the closure as local 0 and `args` after it, as with call_closure, so
+ * nargs is its arity minus 1. Returns the state like minivm_run. */
+int32_t minivm_call_closure(MiniVm *vm, const MiniVmValue *closure, const MiniVmValue *args, uint32_t nargs);
 
 /* Finishes the host call a suspended VM waits on, with its results, and
  * continues the run. Returns the state afterwards, like minivm_run. A wrong
@@ -121,8 +130,8 @@ int32_t minivm_resume(MiniVm *vm, const MiniVmValue *results, uint32_t nresults)
 int32_t minivm_abort_host_call(MiniVm *vm);
 
 uint32_t minivm_trap_ip(const MiniVm *vm); /* when MINIVM_TRAPPED */
-/* Results of a finished run. Array results stay readable with the array
- * API until the next minivm_reset or minivm_load. */
+/* Results of a finished run. Heap results stay readable with the host API
+ * until the next run, minivm_collect, reset or load. Pin one to keep it. */
 uint32_t minivm_result_count(const MiniVm *vm);
 int32_t minivm_result(MiniVm *vm, uint32_t index, MiniVmValue *out);
 
@@ -138,6 +147,23 @@ uint64_t minivm_get_fuel(const MiniVm *vm);
  * run traps before its next instruction (after the resume, if the call
  * suspends), so the host may stop its work early. */
 int32_t minivm_charge_fuel(MiniVm *vm, uint64_t amount);
+
+/*
+ * Pins: heap values the host keeps across runs. A run collects garbage, and
+ * the only roots outside it are pins, so a handle the host keeps without a
+ * pin may later name a freed or different object. A pin's handle is a small
+ * number, valid until minivm_unpin or a reset. Each returns an error code:
+ * PinsFull, InvalidPin, TypeMismatch for a scalar (it needs no pin), or
+ * IllegalRef. Pinning works in any state, so a host function can pin a
+ * closure the guest passes it.
+ */
+int32_t minivm_pin(MiniVm *vm, const MiniVmValue *value, uint32_t *handle);
+int32_t minivm_unpin(MiniVm *vm, uint32_t handle);
+
+/* Collects garbage between runs (MINIVM_READY or MINIVM_FINISHED), for when
+ * the host API runs out of heap: those never collect. Only pins and a
+ * finished run's results survive. Returns an error code. */
+int32_t minivm_collect(MiniVm *vm);
 
 /* Testing aid: collect garbage before every allocating instruction. */
 void minivm_set_gc_stress(MiniVm *vm, int32_t on);
@@ -188,8 +214,9 @@ const char *minivm_import(const MiniVm *vm, uint32_t index, uint32_t *arity, uin
 /*
  * Arrays, for host functions, for the host while the VM is suspended, for
  * a run's arguments and for its results (see minivm_run and minivm_result).
- * No GC runs outside a run, so handles stay valid until the next run, reset
- * or load. During a run, only those the guest can reach stay valid.
+ * No GC runs outside a run (except minivm_collect), so handles stay valid
+ * until the next run, collect, reset or load, or longer if pinned. During a
+ * run, only those the guest can reach or the host pinned stay valid.
  * An array is passed as its handle: `as.raw` of a MINIVM_ARRAY value. Every
  * call is checked like the guest's own instructions, so a bad handle fails
  * with IllegalRef. Each returns an error code. These never collect garbage,

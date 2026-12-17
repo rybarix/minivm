@@ -628,6 +628,17 @@ pub const RunError = error{
     NotSuspended,
 } || VmTrapError;
 
+/// Errors of `Vm.pin` and `Vm.unpin`.
+pub const PinError = error{
+    /// Every pin is in use.
+    PinsFull,
+    /// `unpin` of a handle that isn't pinned.
+    InvalidPin,
+    /// Only heap values can be pinned. Scalars need no pin.
+    TypeMismatch,
+    IllegalRef,
+};
+
 /// Values that carry no heap ref, the only kind a constant can be: a
 /// program outlives every heap.
 pub fn isScalar(value: Value) bool {
@@ -639,7 +650,7 @@ pub fn isScalar(value: Value) bool {
 
 /// Run lifecycle.
 pub const State = enum {
-    /// Fresh or reset; waiting for the host to call an entry function.
+    /// Fresh or reset, waiting for the host to call an entry function.
     ready,
     /// Executing guest code.
     running,
@@ -647,6 +658,7 @@ pub const State = enum {
     /// `resumeWith` or `abortHostCall`.
     suspended,
     /// The run ended normally (`ret` from the entry frame, or `halt`).
+    /// The next run can start from here, on the same heap.
     finished,
     /// The run ended with a trap. Terminal until reset.
     trapped,
@@ -680,9 +692,19 @@ pub const Vm = struct {
     gc_stress: bool = false,
     /// Collections so far. Never reset by the VM.
     gc_runs: u64 = 0,
-    /// The program's imports, by index. `run` checks that every import has
-    /// a host function here with the same signature.
+    /// The program's imports, by index. A run checks that every import has
+    /// a host function here with the same signature, when the program's
+    /// imports or this slice changed since the last check. Change a binding
+    /// by assigning a new slice: one changed in place isn't checked again.
+    /// (Unchecked, a wrong binding still can't break memory: `call_import`
+    /// trusts only the binding's own signature.)
     bindings: []const Binding = &.{},
+    /// The imports and bindings the last successful `checkImports` saw.
+    checked_imports: ?[]const Import = null,
+    checked_bindings: ?[]const Binding = null,
+    /// GC roots the host owns: heap values it keeps between runs, like a
+    /// guest closure it calls later. A free pin is nil. See `pin`.
+    pins: []Value = &.{},
     /// The host call a SUSPENDED VM is waiting on.
     pending: PendingHostCall = .{},
     /// Instructions the guest may still execute. Each one costs 1.
@@ -791,25 +813,59 @@ pub const Vm = struct {
 
     /// Starts a run: calls function `index` of the program with `args` and
     /// executes until the run finishes or traps. Read results with `results()`.
-    /// Only works on a READY VM. An array argument must be one the host built
-    /// with the array API since the last reset: the run roots it from here on.
+    /// Works on a READY or FINISHED VM. The heap carries over from the last
+    /// run, but nothing in it stays alive unless it's pinned or an argument:
+    /// the last run's results lose their root here.
+    /// A heap argument must be a live object, one the host built with the
+    /// host API or got from the guest, and still pinned if a run happened
+    /// in between. The run roots it from here on.
     /// Bounded by `fuel`: an endless loop traps with OutOfFuel.
     pub fn run(vm: *Vm, index: usize, args: []const Value) RunError!void {
-        if (vm.state != .ready) return RunError.NotReady;
-        try vm.checkImports();
+        try vm.checkIdle();
         if (index >= vm.program.functions.len) return RunError.IllegalFunction;
+        if (args.len != vm.program.functions[index].arity) return RunError.ArityMismatch;
+        try vm.start(index, null, args);
+    }
+
+    /// Starts a run like `run`, calling `closure` with `args`, as
+    /// `call_closure` would: the closure is its function's local 0 and the
+    /// arguments come after it. For a closure the host got from the guest
+    /// and kept (pinned) since.
+    pub fn callClosure(vm: *Vm, closure_value: Value, args: []const Value) RunError!void {
+        try vm.checkIdle();
+        const ref = switch (closure_value) {
+            .closure => |r| r,
+            else => return RunError.TypeMismatch,
+        };
+        const index = closure.functionOf(&vm.heap, ref) catch return RunError.IllegalRef;
+        if (index >= vm.program.functions.len) return RunError.IllegalFunction;
+        if (args.len + 1 != vm.program.functions[index].arity) return RunError.ArityMismatch;
+        try vm.start(index, closure_value, args);
+    }
+
+    fn checkIdle(vm: *Vm) RunError!void {
+        if (vm.state != .ready and vm.state != .finished) return RunError.NotReady;
+        try vm.checkImports();
+    }
+
+    /// Calls function `index` with `first` (if any) and `args` as its
+    /// arguments. The caller checked the index and the arity.
+    fn start(vm: *Vm, index: usize, first: ?Value, args: []const Value) RunError!void {
         const entry = vm.program.functions[index];
-        if (args.len != entry.arity) return RunError.ArityMismatch;
+        const lead: usize = if (first != null) 1 else 0;
+        if (first) |f| try vm.checkHostValue(f);
         for (args) |arg| {
             try vm.checkHostValue(arg);
         }
-        if (args.len > vm.stack.len) return RunError.StackOverflow;
+        if (lead + args.len > vm.stack.len) return RunError.StackOverflow;
 
-        // READY has no frames. The arguments go to the bottom of the stack
-        // and become the entry frame's first locals.
+        // No frames between runs. The arguments go to the bottom of the
+        // stack and become the entry frame's first locals. That drops the
+        // last run's results.
         vm.fp = 0;
-        @memmove(vm.stack[0..args.len], args);
-        vm.sp = args.len;
+        if (first) |f| vm.stack[0] = f;
+        @memmove(vm.stack[lead..][0..args.len], args);
+        vm.sp = lead + args.len;
         // The entry frame's return_ip is never used: ret from it finishes the run.
         try vm.pushFrame(entry.locals_count, entry.max_operands, entry.arity, entry.return_count, 0);
         vm.ip = entry.entry_ip;
@@ -819,9 +875,14 @@ pub const Vm = struct {
     }
 
     /// Back to READY, from any state: drops the current run (its stack,
-    /// frames and any pending host call) and every heap object. Keeps the
-    /// program, the host functions, the fuel and `gc_runs`.
+    /// frames and any pending host call), every pin and every heap object.
+    /// Keeps the program, the host functions, the fuel and `gc_runs`, and
+    /// checks the imports again on the next run. Reset after changing the
+    /// program, or a slice changed in place.
     pub fn reset(vm: *Vm) void {
+        @memset(vm.pins, Value.nilValue());
+        vm.checked_imports = null;
+        vm.checked_bindings = null;
         vm.ip = 0;
         vm.sp = 0;
         vm.fp = 0;
@@ -832,8 +893,8 @@ pub const Vm = struct {
     }
 
     /// The entry function's results once the run has finished, null before.
-    /// Empty after `halt`. Arrays among them stay readable with the array
-    /// API until the next reset, since no GC runs on a finished VM.
+    /// Empty after `halt`. Heap values among them stay readable with the
+    /// host API until the next run, collection or reset. Pin one to keep it.
     pub fn results(vm: *const Vm) ?[]const Value {
         if (vm.state != .finished) return null;
         return vm.stack[0..vm.sp];
@@ -880,8 +941,41 @@ pub const Vm = struct {
     //
     // These never collect garbage, and no GC runs while host code runs or
     // the VM is suspended: every ref the host holds stays valid until the
-    // guest runs again. The cost: an allocation can fail with HeapExhausted
-    // even when the heap holds garbage.
+    // guest runs again, or the host calls `collect`. The cost: an
+    // allocation can fail with HeapExhausted even when the heap holds
+    // garbage. Between runs, `collect` frees it.
+    //
+    // A ref the host keeps across runs must be pinned, or the GC frees its
+    // object, and the ref may later point at a different object. That's a
+    // wrong value, never a bad memory access.
+
+    /// Keeps the heap value `value` alive until `unpin`, across runs and
+    /// collections (not resets). Returns its pin's handle. Works in any state,
+    /// so a host function can pin a closure the guest hands it.
+    pub fn pin(vm: *Vm, value: Value) PinError!u32 {
+        if (isScalar(value)) return PinError.TypeMismatch;
+        try vm.checkHostValue(value);
+        for (vm.pins, 0..) |*p, i| {
+            if (p.* == .nil) {
+                p.* = value;
+                return @intCast(i);
+            }
+        }
+        return PinError.PinsFull;
+    }
+
+    /// Frees a pin. Its value lives on only if something else reaches it.
+    pub fn unpin(vm: *Vm, handle: u32) PinError!void {
+        if (handle >= vm.pins.len or vm.pins[handle] == .nil) return PinError.InvalidPin;
+        vm.pins[handle] = Value.nilValue();
+    }
+
+    /// Collects garbage on a READY or FINISHED VM. Pins and a finished
+    /// run's results survive, every other ref the host holds is dead.
+    pub fn collect(vm: *Vm) RunError!void {
+        if (vm.state != .ready and vm.state != .finished) return RunError.NotReady;
+        try vm.collectNow();
+    }
 
     /// A new empty array with room for `capacity` elements.
     pub fn arrayNew(vm: *Vm, capacity: u32) array.ArrayError!Ref {
@@ -976,8 +1070,10 @@ pub const Vm = struct {
 
     /// Every import has a binding at its index with the same signature: the
     /// builtin of its name for a `std.` import, a host function otherwise.
-    fn checkImports(vm: *const Vm) RunError!void {
+    /// Remembers what it accepted, so runs with the same slices skip it.
+    fn checkImports(vm: *Vm) RunError!void {
         const imports = vm.program.imports;
+        if (sameSlice(Import, vm.checked_imports, imports) and sameSlice(Binding, vm.checked_bindings, vm.bindings)) return;
         if (imports.len > vm.bindings.len) return RunError.ImportMismatch;
         for (imports, vm.bindings[0..imports.len]) |import, binding| {
             if (import.arity != binding.arity() or import.return_count != binding.returnCount())
@@ -987,6 +1083,13 @@ pub const Vm = struct {
                 .builtin => |b| if (b != builtins.lookup(import.name)) return RunError.ImportMismatch,
             }
         }
+        vm.checked_imports = imports;
+        vm.checked_bindings = vm.bindings;
+    }
+
+    fn sameSlice(comptime T: type, checked: ?[]const T, current: []const T) bool {
+        const c = checked orelse return false;
+        return c.ptr == current.ptr and c.len == current.len;
     }
 
     /// Where the run trapped: the ip of the faulting instruction, null
@@ -1182,16 +1285,16 @@ pub const Vm = struct {
     /// Roots are `stack[0..sp]`: every frame's locals and operands. Handlers
     /// pop from a local OperandStack view and write `vm.sp` back only at the
     /// end, so the operands a handler popped are still roots while it runs.
-    fn collect(vm: *Vm) VmTrapError!void {
+    fn collectNow(vm: *Vm) VmTrapError!void {
         var wl = gc.Worklist.init(vm.gc_worklist);
-        gc.mark(&vm.heap, vm.stack[0..vm.sp], &wl) catch return VmTrapError.IllegalRef;
+        gc.markAll(&vm.heap, &.{ vm.stack[0..vm.sp], vm.pins }, &wl) catch return VmTrapError.IllegalRef;
         gc.sweep(&vm.heap) catch return VmTrapError.IllegalRef;
         vm.gc_runs += 1;
     }
 
     /// In stress mode, collects before an allocating instruction does its work.
     fn stressCollect(vm: *Vm) VmTrapError!void {
-        if (vm.gc_stress) try vm.collect();
+        if (vm.gc_stress) try vm.collectNow();
     }
 
     /// For a failed allocation: rethrows anything but HeapExhausted. For
@@ -1199,7 +1302,7 @@ pub const Vm = struct {
     /// the heap is full of live data and HeapExhausted reaches the guest.
     fn collectAfter(vm: *Vm, err: array.ArrayError) VmTrapError!void {
         if (err != error.HeapExhausted) return err;
-        try vm.collect();
+        try vm.collectNow();
     }
 
     /// Calls import `index`: a builtin or a host function. Its arguments are

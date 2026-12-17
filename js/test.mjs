@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadMiniVm, encodeModule, ins, MiniVmTrap, MiniVmError } from "./minivm.mjs";
+import { loadMiniVm, encodeModule, ins, MiniVmTrap, MiniVmError, GuestFunction } from "./minivm.mjs";
 
 const wasmPath = process.argv[2];
 if (!wasmPath) throw new Error("usage: node js/test.mjs <minivm.wasm> (or `zig build test-js`)");
@@ -175,7 +175,7 @@ test("runs again, and refuses a second run while one is suspended", async () => 
   assert.deepEqual(await first, [3]);
 
   vm.setHost({ "app.fetch": async () => [10, 20] });
-  assert.deepEqual(await vm.run(), [30]); // after a finished run, run resets by itself
+  assert.deepEqual(await vm.run(), [30]); // a finished VM runs again
   vm.dispose();
 });
 
@@ -276,7 +276,7 @@ test("VMs above 2 GiB of wasm memory work", async () => {
 });
 
 test("arrays cross run as arguments and results", async () => {
-  // fn(a, b) { return [b, a], len(a) }, run twice to see the heap reset in between
+  // fn(a, b) { return [b, a], len(a) }, run twice on the same heap
   for (const gcStress of [false, true]) {
     const vm = minivm.createVm({ memory: 4096, gcStress });
     vm.load(encodeModule({
@@ -573,16 +573,13 @@ test("closures: a counter in a cell, and closures stay inside the guest", async 
   }));
   assert.deepEqual(await vm.run(), [1, 2]);
 
-  // Returning the closure itself: refused with a clear error.
+  // Returning a cell: refused with a clear error.
   vm.load(encodeModule({
-    code: [ins("push_const", 0), ins("cell_new"), ins("make_closure", 1), ins("ret"), ins("ret")],
-    functions: [
-      { entryIp: 0, arity: 0, returnCount: 1, locals: 0, maxOperands: 2 },
-      { entryIp: 4, arity: 1, returnCount: 0, locals: 1, maxOperands: 0, captures: 1 },
-    ],
+    code: [ins("push_const", 0), ins("cell_new"), ins("ret")],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 0, maxOperands: 1 }],
     constants: [0],
   }));
-  await assert.rejects(vm.run(), (e) => e instanceof TypeError && /closure can't leave/.test(e.message));
+  await assert.rejects(vm.run(), (e) => e instanceof TypeError && /cell can't leave/.test(e.message));
 
   // Passing a cell to a host function: the host never sees it, and the run
   // ends with HostError.
@@ -604,5 +601,124 @@ test("closures: a counter in a cell, and closures stay inside the guest", async 
 
   // Fields that don't fit the format throw instead of wrapping.
   assert.throws(() => encodeModule({ functions: [{ entryIp: 0, arity: 1, returnCount: 0, maxOperands: 0, captures: 70000 }] }), RangeError);
+  vm.dispose();
+});
+
+// main: app.on("tick", counter closure), app.on("echo", echo closure)
+// counter(self, step): cell += step, return cell
+// echo(self, x): return x
+// garbage(): allocates, so runs collect
+const handlerModule = encodeModule({
+  code: [
+    ins("push_string", 0), ins("push_const", 0), ins("cell_new"), ins("make_closure", 1), ins("call_import", 0),
+    ins("push_string", 1), ins("make_closure", 2), ins("call_import", 0), ins("ret"),
+    // counter, at 9
+    ins("load_capture", 0), ins("cell_get"), ins("load_local", 1), ins("add"), ins("store_local", 2),
+    ins("load_capture", 0), ins("load_local", 2), ins("cell_set"), ins("load_local", 2), ins("ret"),
+    // echo, at 19
+    ins("load_local", 1), ins("ret"),
+    // garbage, at 21
+    ins("array_new", 64), ins("drop"), ins("ret"),
+    // trap, at 24: 1 / 0
+    ins("push_const", 1), ins("push_const", 0), ins("div"), ins("ret"),
+  ],
+  functions: [
+    { entryIp: 0, arity: 0, returnCount: 0, locals: 0, maxOperands: 3 },
+    { entryIp: 9, arity: 2, returnCount: 1, locals: 3, maxOperands: 3, captures: 1 },
+    { entryIp: 19, arity: 2, returnCount: 1, locals: 2, maxOperands: 1 },
+    { entryIp: 21, arity: 0, returnCount: 0, locals: 0, maxOperands: 1 },
+    { entryIp: 24, arity: 0, returnCount: 1, locals: 0, maxOperands: 2 },
+  ],
+  constants: [0, 1],
+  strings: ["tick", "echo"],
+  imports: [{ name: "app.on", arity: 2, returnCount: 0 }],
+});
+
+function handlerVm(options = {}) {
+  const handlers = new Map();
+  const vm = minivm.createVm({ memory: 8192, ...options, host: { "app.on": (name, fn) => { handlers.set(name, fn); } } });
+  vm.load(handlerModule);
+  return { vm, handlers };
+}
+
+test("guest functions: the host keeps handlers and calls them later", async () => {
+  for (const gcStress of [false, true]) {
+    const { vm, handlers } = handlerVm({ gcStress });
+    await vm.run();
+    const tick = handlers.get("tick");
+    assert.ok(tick instanceof GuestFunction);
+    assert.deepEqual(await tick.call(1), [1]);
+    await vm.run(3); // garbage, then collections
+    assert.deepEqual(await tick.call(10), [11]); // the cell lived on
+    assert.deepEqual(await vm.call(tick, [100]), [111]);
+    if (gcStress) assert.ok(vm.gcRuns > 0);
+
+    // A GuestFunction goes back in as the closure it is.
+    const echo = handlers.get("echo");
+    const [same] = await echo.call(tick);
+    assert.ok(same instanceof GuestFunction && same !== tick);
+    assert.deepEqual(await same.call(1), [112]);
+    vm.dispose();
+  }
+});
+
+test("guest functions: release, reset, reload and traps end them", async () => {
+  const { vm, handlers } = handlerVm();
+  await vm.run();
+  const tick = handlers.get("tick");
+  tick.release();
+  tick.release(); // twice does nothing
+  assert.ok(tick.released);
+  await assert.rejects(tick.call(1), (e) => e instanceof MiniVmError && e.code === "InvalidPin");
+
+  await vm.run();
+  const echo = handlers.get("echo");
+  await assert.rejects(vm.run(4), (e) => e instanceof MiniVmTrap && e.trap === "ArithmeticError");
+  assert.ok(echo.released); // the trap reset the heap
+  await assert.rejects(echo.call(1), (e) => e instanceof MiniVmError && e.code === "InvalidPin");
+
+  await vm.run();
+  const again = handlers.get("echo");
+  vm.reset();
+  await assert.rejects(again.call(1), (e) => e.code === "InvalidPin");
+  await vm.run();
+  const loaded = handlers.get("echo");
+  vm.load(handlerModule);
+  await assert.rejects(loaded.call(1), (e) => e.code === "InvalidPin");
+
+  // Not its VM, not a GuestFunction, wrong arity.
+  const other = handlerVm();
+  await other.vm.run();
+  await assert.rejects(vm.call(other.handlers.get("echo"), [1]), TypeError);
+  await assert.rejects(vm.call(() => {}, []), TypeError);
+  await vm.run();
+  await assert.rejects(handlers.get("echo").call(), (e) => e instanceof MiniVmError && e.code === "ArityMismatch");
+  other.vm.dispose();
+  vm.dispose();
+});
+
+test("guest functions: each holds a pin until released", async () => {
+  const { vm, handlers } = handlerVm({ pinCount: 3 });
+  await vm.run(); // pins 2
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmTrap && e.trap === "HostError" && e.cause.code === "PinsFull");
+  await vm.run(); // the trap reset the VM, so the pins are free again
+  handlers.get("tick").release();
+  handlers.get("echo").release();
+  await vm.run(); // fits, since those two were released
+  vm.dispose();
+});
+
+test("arguments built by the host collect old garbage when the heap is full", async () => {
+  // Only the host allocates here: without collecting between runs, the
+  // strings of earlier runs would fill the heap.
+  const vm = minivm.createVm({ memory: 4096 });
+  vm.load(encodeModule({
+    code: [ins("load_local", 0), ins("len"), ins("ret")],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 1, locals: 1, maxOperands: 1 }],
+  }));
+  for (let i = 0; i < 40; i++) {
+    assert.deepEqual(await vm.run(0, ["x".repeat(500)]), [500]);
+  }
+  assert.ok(vm.gcRuns > 0);
   vm.dispose();
 });

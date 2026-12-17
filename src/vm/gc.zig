@@ -64,11 +64,18 @@ pub const Worklist = struct {
 /// black on entry (fresh, or after a sweep); `wl` may hold anything, it's
 /// reset first.
 pub fn mark(heap: *const Heap, roots: []const Value, wl: *Worklist) GcError!void {
+    return markAll(heap, &.{roots}, wl);
+}
+
+/// `mark` with roots in several places, like the VM stack and the host's pins.
+pub fn markAll(heap: *const Heap, root_sets: []const []const Value, wl: *Worklist) GcError!void {
     wl.len = 0;
     wl.overflowed = false;
 
-    for (roots) |root| {
-        try shadeValue(heap, wl, root);
+    for (root_sets) |roots| {
+        for (roots) |root| {
+            try shadeValue(heap, wl, root);
+        }
     }
 
     while (true) {

@@ -131,8 +131,8 @@ test "vm run executes the entry function to completion" {
     try t.expectEqual(0, vm.fp);
     try t.expectEqual(0, vm.results().?.len);
 
-    // One run per VM: a second call is rejected and the VM stays finished.
-    try t.expectError(RunError.NotReady, vm.run(0, &.{ .{ .integer = 1 }, .{ .integer = 2 } }));
+    // A finished VM runs again.
+    try vm.run(0, &.{ .{ .integer = 1 }, .{ .integer = 2 } });
     try t.expectEqual(.finished, vm.state);
 }
 
@@ -1414,6 +1414,29 @@ test "host call traps" {
     try t.expectEqual(0, counter);
 }
 
+test "run checks the imports once, until the slices change or a reset" {
+    var stack: [8]Value = undefined;
+    var frames: [1]Frame = undefined;
+    var bindings = [_]Binding{.{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } }};
+    var vm = Vm{
+        .stack = &stack,
+        .frames = &frames,
+        .bindings = &bindings,
+        .program = try loadProgram(.{
+            .code = &.{ret},
+            .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 }},
+            .imports = &.{.{ .name = "host.f", .arity = 2, .return_count = 1 }},
+        }),
+    };
+    try vm.run(0, &.{});
+    // Changed in place: the same slice isn't checked again, as documented.
+    bindings[0].host.arity = 1;
+    try vm.run(0, &.{});
+    // A reset forgets what was checked.
+    vm.reset();
+    try t.expectError(RunError.ImportMismatch, vm.run(0, &.{}));
+}
+
 test "run rejects imports the host doesn't match" {
     const add_fn: Binding = .{ .host = .{ .arity = 2, .return_count = 1, .func = hostAdd } };
     const TestCase = struct { name: []const u8, bindings: []const Binding };
@@ -1440,6 +1463,9 @@ test "run rejects imports the host doesn't match" {
         t.expectEqual(.ready, vm.state) catch |e| return failed(case.name, e); // nothing ran
         vm.bindings = &.{add_fn}; // fixed: now it runs
         vm.run(0, &.{}) catch |e| return failed(case.name, e);
+        // Broken again by a new slice: checked again.
+        vm.bindings = case.bindings;
+        t.expectError(RunError.ImportMismatch, vm.run(0, &.{})) catch |e| return failed(case.name, e);
     }
 
     // An import may not return more than the VM's result buffer holds.

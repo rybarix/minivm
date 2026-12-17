@@ -240,8 +240,8 @@ int main(void) {
   printf("fetch + add through the host: %lld\n", (long long)result.as.integer);
 
   /* Rejected calls change nothing and say why. */
-  CHECK(minivm_run(vm, 0, NULL, 0) == MINIVM_FINISHED);
-  CHECK(strcmp(last_error(vm), "NotReady") == 0);
+  CHECK(minivm_run(vm, 99, NULL, 0) == MINIVM_FINISHED);
+  CHECK(strcmp(last_error(vm), "IllegalFunction") == 0);
   CHECK(minivm_resume(vm, NULL, 0) == MINIVM_FINISHED);
   CHECK(strcmp(last_error(vm), "NotSuspended") == 0);
 
@@ -411,6 +411,26 @@ int main(void) {
   CHECK(minivm_map_get(vm, (uint32_t)handles.as.raw, &fn, &got_value, &found) == 0);
   CHECK(found == 1 && got_value.as.integer == 1);
   CHECK(minivm_map_get(vm, (uint32_t)handles.as.raw, &cell, &got_value, &found) == 0 && found == 0);
+
+  /* The host keeps the closure and calls it later. Pinned, it survives a
+   * collection, and so does the cell it captured. */
+  uint32_t pin;
+  CHECK(minivm_pin(vm, &fn, &pin) == 0);
+  CHECK(minivm_collect(vm) == 0);
+  CHECK(minivm_call_closure(vm, &fn, NULL, 0) == MINIVM_FINISHED);
+  CHECK(minivm_result(vm, 0, &result) == 0);
+  CHECK(result.tag == MINIVM_CELL && result.as.raw == cell.as.raw);
+  CHECK(minivm_call_closure(vm, &fn, &value, 1) == MINIVM_FINISHED); /* g takes no arguments */
+  CHECK(strcmp(last_error(vm), "ArityMismatch") == 0);
+  CHECK(minivm_call_closure(vm, &value, NULL, 0) == MINIVM_FINISHED); /* not a closure */
+  CHECK(strcmp(last_error(vm), "TypeMismatch") == 0);
+  CHECK(strcmp(minivm_error_name(minivm_pin(vm, &value, &pin)), "TypeMismatch") == 0); /* scalars need no pin */
+  CHECK(minivm_unpin(vm, pin) == 0);
+  CHECK(strcmp(minivm_error_name(minivm_unpin(vm, pin)), "InvalidPin") == 0);
+  /* Unpinned, it's garbage after the next collection. */
+  CHECK(minivm_collect(vm) == 0);
+  CHECK(minivm_call_closure(vm, &fn, NULL, 0) == MINIVM_FINISHED);
+  CHECK(strcmp(last_error(vm), "IllegalRef") == 0);
   minivm_reset(vm);
 
   /* The smallest region the program fits in: below it the load fails, and

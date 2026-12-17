@@ -52,6 +52,7 @@ const TestVm = struct {
     frames: [8]Frame = undefined,
     memory: [1024]u8 align(heap_mod.alignment) = undefined,
     worklist: [2]heap_mod.Ref = undefined,
+    pins: [4]Value = @splat(Value.nilValue()),
     vm: Vm = undefined,
 
     fn init(tv: *TestVm, program: Program, gc_stress: bool) !*Vm {
@@ -60,6 +61,7 @@ const TestVm = struct {
             .frames = &tv.frames,
             .heap = heap_mod.Heap.init(&tv.memory),
             .gc_worklist = &tv.worklist,
+            .pins = &tv.pins,
             .gc_stress = gc_stress,
             .program = try internals.loadProgram(program),
         };
@@ -373,13 +375,7 @@ test "closure: a cycle of a cell and a closure is collected" {
     }, true);
     try vm.run(0, &.{});
     try t.expect(vm.gc_runs > 0);
-    // No cell or closure is left in the heap.
-    var at: u32 = 0;
-    while (at < vm.heap.top) {
-        const h = try vm.heap.header(heap_mod.Ref.toRef(at + heap_mod.header_len));
-        try t.expect(h.kind != .cell and h.kind != .closure);
-        at += h.len;
-    }
+    try expectNoClosures(vm);
 }
 
 test "closure: a plain call of a capturing function reads whatever closure is in local 0" {
@@ -396,4 +392,148 @@ test "closure: a plain call of a capturing function reads whatever closure is in
     }, false);
     try vm.run(0, &.{});
     try t.expectEqual(10, vm.results().?[0].integer);
+}
+
+// --- the host calls closures ---
+
+/// fn 0 makes a counter closure, fn 1 is the counter, fn 2 makes garbage
+/// (so the next allocation collects), fn 3 returns a fresh array.
+const host_main = [_]Instruction{ k(0), cell_new, makeClosure(1), ret };
+const host_garbage = [_]Instruction{ ins(.array_new, 16), drop, ins(.array_new, 16), drop, ret };
+const host_code = host_main ++ counter_fn ++ host_garbage ++ [_]Instruction{ ins(.array_new, 0), ret };
+const host_functions = [_]FnProto{
+    .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 1 },
+    blk: {
+        var f = counter_proto;
+        f.entry_ip = host_main.len;
+        break :blk f;
+    },
+    .{ .entry_ip = host_main.len + counter_fn.len, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+    .{ .entry_ip = host_main.len + counter_fn.len + host_garbage.len, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 1 },
+};
+const host_program: Program = .{ .code = &host_code, .functions = &host_functions, .constants = &constants };
+
+/// No cell or closure is left in the heap.
+fn expectNoClosures(vm: *const Vm) !void {
+    var at: u32 = 0;
+    while (at < vm.heap.top) {
+        const h = try vm.heap.header(heap_mod.Ref.toRef(at + heap_mod.header_len));
+        try t.expect(h.kind != .cell and h.kind != .closure);
+        at += h.len;
+    }
+}
+
+test "host closure: a pinned closure keeps its cell across runs and collections" {
+    for ([_]bool{ false, true }) |gc_stress| {
+        var tv: TestVm = .{};
+        const vm = try tv.init(host_program, gc_stress);
+        try vm.run(0, &.{});
+        const counter = vm.results().?[0];
+        const handle = try vm.pin(counter);
+
+        try vm.callClosure(counter, &.{});
+        try t.expectEqual(1, vm.results().?[0].integer);
+        // Runs that collect, and a collection by the host, between calls.
+        try vm.run(2, &.{});
+        try vm.collect();
+        try vm.callClosure(counter, &.{});
+        try t.expectEqual(2, vm.results().?[0].integer);
+        try vm.run(2, &.{});
+        try vm.callClosure(counter, &.{});
+        try t.expectEqual(3, vm.results().?[0].integer);
+        try t.expect(vm.gc_runs > 0);
+
+        // Unpinned, it's garbage.
+        try vm.unpin(handle);
+        try vm.collect();
+        try expectNoClosures(vm);
+        try t.expectError(error.IllegalRef, vm.callClosure(counter, &.{}));
+    }
+}
+
+fn hostOn(ctx: ?*anyopaque, vm: *Vm, args: []const Value, _: []Value) anyerror!internals.HostResult {
+    const saved: *Value = @ptrCast(@alignCast(ctx.?));
+    _ = try vm.pin(args[0]);
+    saved.* = args[0];
+    return .returned;
+}
+
+test "host closure: a host function pins a closure the guest hands it" {
+    // main: app.on(counter closure), then the host calls it.
+    const main = [_]Instruction{ k(0), cell_new, makeClosure(1), ins(.call_import, 0), ret };
+    const code = main ++ counter_fn ++ host_garbage;
+    var counter = counter_proto;
+    counter.entry_ip = main.len;
+    for ([_]bool{ false, true }) |gc_stress| {
+        var saved: Value = Value.nilValue();
+        var tv: TestVm = .{};
+        const vm = try tv.init(.{
+            .code = &code,
+            .functions = &.{
+                .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 3, .return_count = 0 },
+                counter,
+                .{ .entry_ip = main.len + counter_fn.len, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+            },
+            .constants = &constants,
+            .imports = &.{.{ .name = "app.on", .arity = 1, .return_count = 0 }},
+        }, gc_stress);
+        vm.bindings = &.{.{ .host = .{ .arity = 1, .return_count = 0, .func = hostOn, .ctx = &saved } }};
+
+        try vm.run(0, &.{});
+        try vm.run(2, &.{}); // garbage, so the closure must be pinned to survive
+        try vm.callClosure(saved, &.{});
+        try t.expectEqual(1, vm.results().?[0].integer);
+        try vm.callClosure(saved, &.{});
+        try t.expectEqual(2, vm.results().?[0].integer);
+    }
+}
+
+test "host closure: a finished run's results survive a collection, other host refs don't" {
+    var tv: TestVm = .{};
+    const vm = try tv.init(host_program, false);
+    try vm.run(3, &.{});
+    const result = vm.results().?[0];
+    const loose = try vm.arrayNew(4); // built by the host, never passed or pinned
+    try vm.collect();
+    _ = try vm.arrayLen(result.array);
+    try t.expectError(error.IllegalRef, vm.arrayLen(loose));
+}
+
+test "host closure: pins" {
+    var tv: TestVm = .{};
+    const vm = try tv.init(host_program, false);
+    try t.expectError(error.TypeMismatch, vm.pin(.{ .integer = 1 }));
+    try t.expectError(error.IllegalRef, vm.pin(.{ .array = heap_mod.Ref.toRef(8) }));
+    try t.expectError(error.InvalidPin, vm.unpin(0));
+    try t.expectError(error.InvalidPin, vm.unpin(99));
+
+    const a = Value{ .array = try vm.arrayNew(0) };
+    for (0..tv.pins.len) |i| {
+        try t.expectEqual(i, try vm.pin(a));
+    }
+    try t.expectError(error.PinsFull, vm.pin(a));
+    try vm.unpin(2);
+    try t.expectError(error.InvalidPin, vm.unpin(2));
+    try t.expectEqual(2, try vm.pin(a)); // the free pin is reused
+
+    vm.reset();
+    try t.expectError(error.InvalidPin, vm.unpin(0));
+}
+
+test "host closure: calls that are rejected" {
+    var tv: TestVm = .{};
+    const vm = try tv.init(host_program, false);
+    try vm.run(0, &.{});
+    const counter = vm.results().?[0];
+    try t.expectError(error.TypeMismatch, vm.callClosure(.{ .integer = 1 }, &.{}));
+    try t.expectError(error.ArityMismatch, vm.callClosure(counter, &.{.{ .integer = 1 }}));
+    try t.expectEqual(.finished, vm.state); // rejected before anything ran
+
+    // A trapped VM takes no calls until it's reset.
+    vm.fuel = 0;
+    try t.expectError(error.OutOfFuel, vm.callClosure(counter, &.{}));
+    vm.fuel = 1000;
+    try t.expectError(error.NotReady, vm.callClosure(counter, &.{}));
+    try t.expectError(error.NotReady, vm.run(0, &.{}));
+    try t.expectError(error.NotReady, vm.collect());
 }

@@ -20,9 +20,19 @@
 // distinct on one side but not the other (guest 1 and 1.0 are both JS 1, JS
 // 1 and 1n are both guest 1) throw a TypeError instead of losing an entry.
 // Arrays, strings and maps are copied in and out. Guest integers come back
-// as numbers, or as BigInts beyond 2^53. Guest closures and cells can't
-// leave the VM yet: as a result, or as an argument to a host function (which
-// ends the run with a HostError trap), they throw a TypeError.
+// as numbers, or as BigInts beyond 2^53. A guest closure comes out as a
+// GuestFunction, which JS can call later and pass back in:
+//
+//   vm.setHost({ "app.on": (name, fn) => handlers.set(name, fn) })
+//   await vm.run()                                    registers handlers
+//   await handlers.get("message").call({ text: "hi" })
+//
+// Runs share one heap until a reset, so a closure keeps its captured state
+// from call to call. A GuestFunction holds one of the VM's pins (`pinCount`,
+// 64 by default) until `release()` or until JS garbage-collects it. A trap
+// resets the VM and kills every GuestFunction. Guest cells can't leave the
+// VM: as a result, or as an argument to a host function (which ends the run
+// with a HostError trap), they throw a TypeError.
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
@@ -176,6 +186,46 @@ function scalarBits(v) {
   throw new TypeError(`minivm can't hold ${typeof v} values`);
 }
 
+/** A guest closure, held by JS. Calling it runs the guest like `vm.run`,
+ * and resolves to its results. Valid until `release()`, or until its VM is
+ * reset (a trap does that), reloaded or disposed. */
+export class GuestFunction {
+  #vm; #handle; #epoch; #bits; #released = false;
+
+  constructor(vm, handle, epoch, bits) {
+    this.#vm = vm;
+    this.#handle = handle;
+    this.#epoch = epoch;
+    this.#bits = bits;
+  }
+
+  /** Calls the closure with `args`. Like `vm.run`, it needs the VM to
+   * itself: from inside a host function of a run in progress, it's refused. */
+  call(...args) {
+    return this.#vm.call(this, args);
+  }
+
+  /** Frees the closure's pin. The guest may still hold the closure, but JS
+   * can't call it anymore. Releasing again does nothing. */
+  release() {
+    if (this.#released) return;
+    this.#released = true;
+    this.#vm.rt.pins.unregister(this);
+    this.#vm.unpin(this.#handle, this.#epoch);
+  }
+
+  get released() {
+    return this.#released || !this.#vm.owns(this.#epoch);
+  }
+
+  /** The closure's payload, for passing it to `vm`, or a MiniVmError. */
+  bitsFor(vm) {
+    if (vm !== this.#vm) throw new TypeError("a GuestFunction only works with its own VM");
+    if (this.released) throw new MiniVmError("InvalidPin", "the GuestFunction was released, or its VM reset or reloaded");
+    return this.#bits;
+  }
+}
+
 /** Loads minivm.wasm from a path, URL or bytes (by default, the file next to this one). */
 export async function loadMiniVm(wasm = new URL("./minivm.wasm", import.meta.url)) {
   let bytes = wasm;
@@ -198,6 +248,8 @@ class Runtime {
   constructor(exports, vms) {
     this.x = exports;
     this.vms = vms;
+    // A GuestFunction JS forgot frees its pin.
+    this.pins = new FinalizationRegistry(({ vm, handle, epoch }) => vm.unpin(handle, epoch));
   }
 
   // Views go stale when wasm memory grows: always make fresh ones.
@@ -221,11 +273,12 @@ class Runtime {
     return new TextDecoder().decode(u8.subarray(ptr, end));
   }
 
-  createVm({ memory = 1 << 20, stackSize = 0, frameCount = 0, gcWorklistSize = 0, fuel, gcStress = false, host = {} } = {}) {
+  createVm({ memory = 1 << 20, stackSize = 0, frameCount = 0, gcWorklistSize = 0, pinCount = 0, fuel, gcStress = false, host = {} } = {}) {
     checkU32(memory, "memory");
     checkU32(stackSize, "stackSize");
     checkU32(frameCount, "frameCount");
     checkU32(gcWorklistSize, "gcWorklistSize");
+    checkU32(pinCount, "pinCount");
     if (fuel !== undefined) fuel = checkFuel(fuel);
 
     // Arguments and results, plus two slots for API calls in between. It
@@ -236,6 +289,7 @@ class Runtime {
     dv.setUint32(scratch, stackSize, true);
     dv.setUint32(scratch + 4, frameCount, true);
     dv.setUint32(scratch + 8, gcWorklistSize, true);
+    dv.setUint32(scratch + 12, pinCount, true);
     const size = u32(this.x.minivm_buffer_size(scratch, memory));
     let buffer = 0;
     try {
@@ -271,6 +325,18 @@ class MiniVm {
     this.pending = null; // { promise, nresults } while suspended
     this.hostError = undefined; // what the last failed host function threw
     this.active = false; // a run is in progress (running or suspended)
+    this.epoch = 0; // bumped when the heap and pins are wiped
+  }
+
+  /** Whether pins from `epoch` are still this VM's. After a trap they
+   * aren't: the next run resets. */
+  owns(epoch) {
+    return this.ptr !== 0 && epoch === this.epoch && this.state !== "trapped";
+  }
+
+  /** Frees a pin, unless the VM wiped it already. */
+  unpin(handle, epoch) {
+    if (this.owns(epoch)) this.x.minivm_unpin(this.ptr, handle);
   }
 
   /** Throws unless the VM is alive and no run is in progress. A run owns
@@ -294,6 +360,7 @@ class MiniVm {
     try {
       this.rt.u8().set(bytes, p);
       code = this.x.minivm_load(this.ptr, p, bytes.length);
+      this.epoch++;
     } finally {
       this.x.minivm_free(p, len);
     }
@@ -359,11 +426,13 @@ class MiniVm {
   get gcRuns() { this.alive(); return Number(BigInt.asUintN(64, this.x.minivm_gc_runs(this.ptr))); }
   get heapSize() { this.alive(); return u32(this.x.minivm_heap_size(this.ptr)); }
 
-  /** Back to ready with an empty heap. `run` does this itself after a
-   * finished or trapped run. Refused while a run is in progress. */
+  /** Back to ready with an empty heap. Every GuestFunction dies. `run` and
+   * `call` do this themselves after a trap. Refused while a run is in
+   * progress. */
   reset() {
     this.idle();
     this.x.minivm_reset(this.ptr);
+    this.epoch++;
     this.pending = null;
   }
 
@@ -383,20 +452,48 @@ class MiniVm {
 
   /** Runs function `entry` with `args` and resolves to its results.
    * Arrays are copied in and out, like for host functions. Rejects with
-   * MiniVmTrap if the guest traps. */
+   * MiniVmTrap if the guest traps. The heap carries over from the last
+   * run, unless that one trapped. */
   async run(entry = 0, args = []) {
+    checkU32(entry, "entry");
+    return this.start(args, () => this.x.minivm_run(this.ptr, entry, this.scratch, args.length));
+  }
+
+  /** Calls a GuestFunction of this VM, like `run` calls a function.
+   * `fn.call(...args)` does the same. */
+  async call(fn, args = []) {
+    if (!(fn instanceof GuestFunction)) throw new TypeError("call takes a GuestFunction");
+    fn.bitsFor(this); // released or dead: refused before anything is built
+    return this.start(args, () => {
+      this.writeSlot(this.tmp, TAG.closure, fn.bitsFor(this));
+      return this.x.minivm_call_closure(this.ptr, this.tmp, this.scratch, args.length);
+    });
+  }
+
+  /** Starts a run with `args` (`begin` makes the call) and drives it to
+   * its end. */
+  async start(args, begin) {
     this.idle();
     const missing = this.missingHostFunctions();
     if (missing.length > 0) throw new MiniVmError("ImportMismatch", `no host function for ${missing.join(", ")}`);
-    if (this.state === "finished" || this.state === "trapped") this.reset();
+    if (this.state === "trapped") this.reset();
     if (args.length > MAX_VALUES) throw new MiniVmError("ArityMismatch");
     this.hostError = undefined;
-    // Built in the heap of the ready VM, and rooted once the run starts.
-    const slots = args.map((v) => this.toGuest(v, new Set()));
+    // Built in the heap of the idle VM, and rooted once the run starts.
+    // The host API never collects: if the heap is full, it may be garbage
+    // from earlier runs, so collect and build them again.
+    let slots;
+    try {
+      slots = args.map((v) => this.toGuest(v, new Set()));
+    } catch (e) {
+      if (!(e instanceof MiniVmError && e.code === "HeapExhausted")) throw e;
+      this.check(this.x.minivm_collect(this.ptr));
+      slots = args.map((v) => this.toGuest(v, new Set()));
+    }
     slots.forEach(({ tag, bits }, i) => this.writeSlot(this.scratch + i * SLOT, tag, bits));
     this.active = true;
     try {
-      return await this.drive(this.x.minivm_run(this.ptr, checkU32(entry, "entry"), this.scratch, args.length));
+      return await this.drive(begin());
     } finally {
       this.active = false;
     }
@@ -514,6 +611,7 @@ class MiniVm {
    * guest heap. */
   toGuest(v, seen) {
     if (typeof v === "string") return this.stringToGuest(v);
+    if (v instanceof GuestFunction) return { tag: TAG.closure, bits: v.bitsFor(this) };
     if (v instanceof Map || isPlainObject(v)) return this.mapToGuest(v, seen);
     const s = scalarBits(v);
     if (s.tag !== TAG.array) return s;
@@ -598,11 +696,20 @@ class MiniVm {
         }
         return out;
       }
-      case TAG.closure:
+      case TAG.closure: {
+        const key = `closure ${bits}`; // not an array or map handle
+        if (copies.has(key)) return copies.get(key);
+        this.writeSlot(this.tmp, tag, bits);
+        this.check(this.x.minivm_pin(this.ptr, this.tmp, this.tmp + SLOT));
+        const handle = this.rt.dv().getUint32(this.tmp + SLOT, true);
+        const fn = new GuestFunction(this, handle, this.epoch, bits);
+        this.rt.pins.register(fn, { vm: this, handle, epoch: this.epoch }, fn);
+        copies.set(key, fn);
+        return fn;
+      }
       case TAG.cell:
-        // Calling guest closures from JS comes later. Until then they stay
-        // inside the guest, rather than coming out as something unusable.
-        throw new TypeError(`a guest ${tag === TAG.closure ? "closure" : "cell"} can't leave the VM yet`);
+        // A box only closures use: JS has nothing to do with it.
+        throw new TypeError("a guest cell can't leave the VM");
       case TAG.string: {
         this.check(this.x.minivm_string_bytes(this.ptr, Number(bits), this.tmp, this.tmp + 4));
         const dv2 = this.rt.dv();

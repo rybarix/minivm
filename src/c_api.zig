@@ -4,10 +4,10 @@
 //! The VM never allocates: the host gives each VM one buffer, and every
 //! byte the VM uses comes from it.
 //!
-//!   ┌──────────┬───────┬────────┬──────────┬─────────┬─────────────────┐
-//!   │ Instance │ stack │ frames │ worklist │ program │ heap (the rest) │
-//!   └──────────┴───────┴────────┴──────────┴─────────┴─────────────────┘
-//!     laid out by minivm_create              laid out by each minivm_load
+//!   ┌──────────┬───────┬────────┬──────────┬──────┬─────────┬─────────────────┐
+//!   │ Instance │ stack │ frames │ worklist │ pins │ program │ heap (the rest) │
+//!   └──────────┴───────┴────────┴──────────┴──────┴─────────┴─────────────────┘
+//!     laid out by minivm_create                     laid out by each minivm_load
 //!
 //! Loading empties the heap anyway, so the program and the heap share the
 //! last region: a bigger program just leaves a smaller heap.
@@ -42,12 +42,15 @@ const Config = extern struct {
     frame_count: u32,
     /// Entries in the GC's worklist (any size works, see gc.zig).
     gc_worklist_size: u32,
+    /// Heap values the host can pin at once (see minivm_pin).
+    pin_count: u32,
 };
 
 const default_config: Config = .{
     .stack_size = 1024,
     .frame_count = 256,
     .gc_worklist_size = 256,
+    .pin_count = 64,
 };
 
 fn withDefaults(config: ?*const Config) Config {
@@ -165,10 +168,13 @@ const error_names = [_][:0]const u8{
     "IllegalImport",
     "HostError",
     "IllegalCapture",
+    // pins
+    "PinsFull",
+    "InvalidPin",
 };
 
 /// Every error the API can report. The build fails if one has no code.
-const ApiError = module_mod.ModuleError || internals.LoadError || internals.RunError ||
+const ApiError = module_mod.ModuleError || internals.LoadError || internals.RunError || internals.PinError ||
     api.vm.value.SlotError || @import("vm/array.zig").ArrayError || @import("vm/string.zig").StringError ||
     @import("vm/map.zig").MapError;
 
@@ -214,6 +220,7 @@ export fn minivm_buffer_size(config: ?*const Config, region_size: usize) usize {
         padded(Value, c.stack_size) +|
         padded(Frame, c.frame_count) +|
         padded(Ref, c.gc_worklist_size) +|
+        padded(Value, c.pin_count) +|
         region_size;
 }
 
@@ -234,9 +241,11 @@ export fn minivm_create(buffer: [*]u8, len: usize, config: ?*const Config) ?*Ins
     const stack = a.alloc(Value, c.stack_size) catch return null;
     const frames = a.alloc(Frame, c.frame_count) catch return null;
     const worklist = a.alloc(Ref, c.gc_worklist_size) catch return null;
+    const pins = a.alloc(Value, c.pin_count) catch return null;
+    @memset(pins, Value.nilValue());
 
     inst.* = .{
-        .vm = .{ .stack = stack, .frames = frames, .gc_worklist = worklist },
+        .vm = .{ .stack = stack, .frames = frames, .gc_worklist = worklist, .pins = pins },
         .region = buffer[fba.end_index..len],
     };
     inst.unload();
@@ -381,6 +390,22 @@ fn run(inst: *Instance, entry: u32, args: []const Slot) ApiError!void {
     try inst.vm.run(entry, values[0..args.len]);
 }
 
+/// Calls the guest closure `closure` with `args`, like minivm_run calls an
+/// entry function. Returns the state afterwards, like `minivm_run`.
+export fn minivm_call_closure(inst: *Instance, closure: *const Slot, args: ?[*]const Slot, nargs: u32) i32 {
+    _ = report(inst, callClosure(inst, closure.*, slots(args, nargs)));
+    return minivm_state(inst);
+}
+
+fn callClosure(inst: *Instance, closure: Slot, args: []const Slot) ApiError!void {
+    var values: [std.math.maxInt(u8)]Value = undefined;
+    if (args.len > values.len) return error.ArityMismatch;
+    for (args, values[0..args.len]) |slot, *value| {
+        value.* = try slot.decode();
+    }
+    try inst.vm.callClosure(try closure.decode(), values[0..args.len]);
+}
+
 /// Finishes a suspended host call with `results`. Returns the state
 /// afterwards, like `minivm_run`.
 export fn minivm_resume(inst: *Instance, results: ?[*]const Slot, nresults: u32) i32 {
@@ -439,6 +464,24 @@ export fn minivm_gc_runs(inst: *const Instance) u64 {
     return inst.vm.gc_runs;
 }
 
+/// Collects garbage between runs (READY or FINISHED). Only pinned values
+/// and a finished run's results survive.
+export fn minivm_collect(inst: *Instance) i32 {
+    return report(inst, inst.vm.collect());
+}
+
+/// Keeps a heap value alive across runs and collections, until
+/// minivm_unpin or a reset. Writes the pin's handle to `handle`.
+export fn minivm_pin(inst: *Instance, value: *const Slot, handle: *u32) i32 {
+    const v = value.decode() catch |err| return report(inst, err);
+    handle.* = inst.vm.pin(v) catch |err| return report(inst, err);
+    return report(inst, {});
+}
+
+export fn minivm_unpin(inst: *Instance, handle: u32) i32 {
+    return report(inst, inst.vm.unpin(handle));
+}
+
 /// Takes `amount` fuel for a host function's work. OutOfFuel if there
 /// wasn't that much: the run then traps before its next instruction.
 export fn minivm_charge_fuel(inst: *Instance, amount: u64) i32 {
@@ -487,8 +530,7 @@ fn dispatch(inst: *Instance, index: u32, args: []const Slot, results: []Slot) i3
 // --- host API: arrays ---
 //
 // For host functions, for the host while the VM is suspended, to build a
-// run's arguments (after a reset) and to read its results (until the next
-// reset). Arrays are passed as their handle (`MiniVmValue.as.raw` of an array value).
+// run's arguments and to read its results (until the next run). Arrays are passed as their handle (`MiniVmValue.as.raw` of an array value).
 // Each returns an error code (0: done).
 
 export fn minivm_array_new(inst: *Instance, capacity: u32, out: *Slot) i32 {
