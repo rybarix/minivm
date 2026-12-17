@@ -106,7 +106,8 @@ fn arraySlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
 
 /// `slice(s, start, end)`: a new string with code points start..end of s,
 /// with the same index rules as `std.array.slice`. Costs a fuel per byte
-/// copied, and for non-ASCII strings a fuel per byte walked to find `end`.
+/// copied, and for non-ASCII strings a fuel per code point walked to find
+/// `end`, each charged before that work.
 fn stringSlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
     const source = try stringArg(args[0]);
     const start_arg = try integerArg(args[1]);
@@ -117,10 +118,11 @@ fn stringSlice(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void 
     const start = clampIndex(start_arg, cp_len);
     const end = @max(start, clampIndex(end_arg, cp_len));
 
-    const ascii = cp_len == text.len;
+    // ASCII needs no walk: code point i is byte i.
+    if (cp_len != text.len) try vm.chargeWork(end);
     const end_byte = string.byteOffset(text, cp_len, end);
     const start_byte = string.byteOffset(text, cp_len, start);
-    try vm.chargeWork(if (ascii) end_byte - start_byte else end_byte);
+    try vm.chargeWork(end_byte - start_byte);
 
     const n: u32 = @intCast(end_byte - start_byte);
     // May collect: `source` is an argument, still on the stack.
