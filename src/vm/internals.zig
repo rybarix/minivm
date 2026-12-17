@@ -865,10 +865,11 @@ pub const Vm = struct {
 
         // No frames between runs. The arguments go to the bottom of the
         // stack and become the entry frame's first locals. That drops the
-        // last run's results.
+        // last run's results. `args` may be those results, so they move
+        // before `first` is written over them.
         vm.fp = 0;
-        if (first) |f| vm.stack[0] = f;
         @memmove(vm.stack[lead..][0..args.len], args);
+        if (first) |f| vm.stack[0] = f;
         vm.sp = lead + args.len;
         // What the host did between runs isn't the guest's work.
         vm.heap_work_charged = vm.heap.work;
