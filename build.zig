@@ -227,8 +227,10 @@ fn addWasm(b: *std.Build, optimize: std.builtin.OptimizeMode) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/c_api.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            // Debug builds are big and slow in wasm. ReleaseSmall unless asked.
-            .optimize = if (optimize == .debug) .small else optimize,
+            // Debug builds are big and slow in wasm. ReleaseSafe unless asked:
+            // this build runs untrusted code, so a broken "can't happen"
+            // should panic (a wasm trap), not be undefined behaviour.
+            .optimize = if (optimize == .debug) .safe else optimize,
             .strip = true, // no debug info: it would be most of the file
         }),
     });
