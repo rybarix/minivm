@@ -723,6 +723,21 @@ test("arguments built by the host collect old garbage when the heap is full", as
   vm.dispose();
 });
 
+/** A module whose function 0 returns `n` arrays nested in each other. */
+function nestedModule(n) {
+  return encodeModule({
+    code: [
+      ins("array_new", 0), ins("store_local", 0), ins("push_const", 0), ins("store_local", 1),
+      ins("load_local", 1), ins("push_const", 1), ins("lt"), ins("if_false_goto", 10), // while i < n
+      ins("array_new", 1), ins("dup"), ins("load_local", 0), ins("array_push"), ins("store_local", 0), // a = [a]
+      ins("load_local", 1), ins("push_const", 2), ins("add"), ins("store_local", 1), ins("goto", -14),
+      ins("load_local", 0), ins("ret"),
+    ],
+    functions: [{ entryIp: 0, arity: 0, returnCount: 1, locals: 2, maxOperands: 3 }],
+    constants: [0, n, 1],
+  });
+}
+
 test("a string the guest refers to many times is copied out once", async () => {
   // push_string makes a new string each time, so share it through a local.
   const vm = minivm.createVm({ memory: 1 << 20 });
@@ -748,5 +763,18 @@ test("a string the guest refers to many times is copied out once", async () => {
   // 2000 copies would be about 200 MB. One is 100 KB.
   const grew = (after.heapUsed + after.external) - (before.heapUsed + before.external);
   assert.ok(grew < 50 * 2 ** 20, `JS memory grew ${grew} bytes`);
+  vm.dispose();
+});
+
+test("guest values nested too deep to copy out are refused", async () => {
+  const vm = minivm.createVm({ memory: 1 << 20 });
+  vm.load(nestedModule(500));
+  let [v] = await vm.run();
+  let depth = 0;
+  while (v.length > 0) { v = v[0]; depth++; }
+  assert.equal(depth, 500);
+
+  vm.load(nestedModule(5000));
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmError && e.code === "NestingTooDeep");
   vm.dispose();
 });

@@ -36,6 +36,9 @@
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
+// Deepest guest value copied out. Copying recurses, so deeper would overflow
+// the JS stack with a RangeError the guest chose the timing of.
+const MAX_DEPTH = 1000;
 const TAG = { nil: 0, integer: 1, float: 2, boolean: 3, array: 4, string: 5, map: 6, closure: 7, cell: 8 };
 const STATES = ["ready", "running", "suspended", "finished", "trapped"];
 const HOST_RETURNED = 0;
@@ -656,16 +659,17 @@ class MiniVm {
 
   /** The guest value at `ptr` as a JS value. Arrays, strings and maps are
    * copied out. */
-  readValue(ptr, copies) {
+  readValue(ptr, copies, depth = 0) {
     const dv = this.rt.dv();
-    return this.fromGuest(dv.getUint8(ptr), dv.getBigUint64(ptr + 8, true), copies);
+    return this.fromGuest(dv.getUint8(ptr), dv.getBigUint64(ptr + 8, true), copies, depth);
   }
 
   /** A guest value, as its tag and 64-bit payload, as a JS value. `copies`
    * maps each heap value copied so far to its copy, so a value the guest
    * refers to many times is copied once: the output stays proportional to
    * the guest's heap. */
-  fromGuest(tag, bits, copies) {
+  fromGuest(tag, bits, copies, depth = 0) {
+    if (depth > MAX_DEPTH) throw new MiniVmError("NestingTooDeep", `guest values nest deeper than ${MAX_DEPTH}`);
     switch (tag) {
       case TAG.nil: return null;
       case TAG.boolean: return bits !== 0n;
@@ -695,9 +699,9 @@ class MiniVm {
           cursor = dv.getUint32(cursorAt, true);
           const k = [dv.getUint8(keyAt), dv.getBigUint64(keyAt + 8, true)];
           const v = [dv.getUint8(valueAt), dv.getBigUint64(valueAt + 8, true)];
-          const key = this.fromGuest(k[0], k[1], copies);
+          const key = this.fromGuest(k[0], k[1], copies, depth + 1);
           if (out.has(key)) throw new TypeError(`map keys collide in JavaScript: guest keys ${String(key)} (integer and float)`);
-          out.set(key, this.fromGuest(v[0], v[1], copies));
+          out.set(key, this.fromGuest(v[0], v[1], copies, depth + 1));
         }
         return out;
       }
@@ -735,7 +739,7 @@ class MiniVm {
         const len = this.rt.dv().getUint32(this.tmp, true);
         for (let i = 0; i < len; i++) {
           this.check(this.x.minivm_array_get(this.ptr, handle, i, this.tmp));
-          out.push(this.readValue(this.tmp, copies));
+          out.push(this.readValue(this.tmp, copies, depth + 1));
         }
         return out;
       }
