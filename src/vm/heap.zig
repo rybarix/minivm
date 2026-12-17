@@ -105,6 +105,11 @@ pub const Heap = struct {
     capacity: u32,
     /// Offset of the first byte no block uses yet.
     top: u32,
+    /// Work done so far, in units: one per `alignment` bytes an allocation
+    /// zeroes, and one per block a search or a collection visits. Its cost
+    /// grows with the heap, not with the instructions that cause it, so the
+    /// VM charges it as fuel (`Vm.chargeHeapWork`). Only ever grows.
+    work: u64 = 0,
 
     /// A heap with no memory: every allocation fails.
     pub const empty: Heap = .{ .memory = &.{}, .capacity = 0, .top = 0 };
@@ -134,6 +139,7 @@ pub const Heap = struct {
         } else {
             start = try heap.takeFree(block_len) orelse return HeapError.HeapExhausted;
         }
+        heap.work +%= block_len / alignment;
         const block: *Header = @ptrCast(@alignCast(&heap.memory[start]));
         block.* = .{ .len = block_len, .kind = kind };
         @memset(heap.memory[start + header_len .. start + block_len], 0);
@@ -147,6 +153,7 @@ pub const Heap = struct {
     fn takeFree(heap: *Heap, block_len: u32) HeapError!?u32 {
         var start: u32 = 0;
         while (start < heap.top) {
+            heap.work +%= 1;
             // Can't overflow: start < top <= capacity <= maxInt(u32) rounded down.
             const h = try heap.header(Ref.toRef(start + header_len));
             if (h.kind == .free and h.len >= block_len) {

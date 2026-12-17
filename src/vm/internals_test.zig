@@ -1841,3 +1841,53 @@ test "reset brings any VM back to ready with an empty heap" {
     try t.expectEqual(.ready, vm.state);
     try t.expect(vm.trapIp() == null);
 }
+
+// --- fuel bounds heap work ---
+
+/// `body`, then a goto back to its start, forever.
+fn loopForever(comptime body: []const Instruction) [body.len + 1]Instruction {
+    const back: i24 = -@as(i24, body.len + 1);
+    return body[0..body.len].* ++ [_]Instruction{.{ .sig = .{ .op = .goto, .imm = back } }};
+}
+
+test "fuel pays for zeroing: a big array_new costs its size" {
+    // array_new 2000, drop, again. Each one zeroes 32 KB, and every other
+    // one collects. At a fuel per instruction that was thousands of
+    // collections for 10,000 fuel. Paying for the work, it's a handful.
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+    var memory: [64 * 1024]u8 align(heap_mod.alignment) = undefined;
+    const code = loopForever(&.{ .{ .unsig = .{ .op = .array_new, .imm = 2000 } }, .{ .simple = .{ .op = .drop } } });
+    var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .program = try loadProgram(.{
+        .code = &code,
+        .functions = &.{.{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 }},
+    }) };
+    vm.fuel = 10_000;
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{}));
+    try t.expect(vm.gc_runs < 10);
+    // Fuel bounds the work, give or take the last instruction's.
+    try t.expect(vm.heap.work <= 10_000 + 2 * memory.len / heap_mod.alignment);
+}
+
+test "fuel pays for collecting: each collection costs the live data it marks" {
+    // 500 live arrays (an argument), and a loop that allocates garbage. In
+    // stress mode every allocation collects and marks all 500.
+    for ([_]bool{ false, true }) |gc_stress| {
+        var stack: [8]Value = undefined;
+        var frames: [2]Frame = undefined;
+        var memory: [64 * 1024]u8 align(heap_mod.alignment) = undefined;
+        const code = loopForever(&.{ .{ .unsig = .{ .op = .array_new, .imm = 0 } }, .{ .simple = .{ .op = .drop } } });
+        var vm = Vm{ .stack = &stack, .frames = &frames, .heap = Heap.init(&memory), .gc_stress = gc_stress, .program = try loadProgram(.{
+            .code = &code,
+            .functions = &.{.{ .entry_ip = 0, .arity = 1, .locals_count = 1, .max_operands = 1, .return_count = 0 }},
+        }) };
+        const live = try vm.arrayNew(500);
+        for (0..500) |_| try vm.arrayPush(live, .{ .array = try vm.arrayNew(0) });
+
+        vm.fuel = 10_000;
+        try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{.{ .array = live }}));
+        // Without stress, little garbage and no collection to speak of.
+        // With it, 10,000 fuel buys about 10,000 / 1,000 collections, not 3,333.
+        try t.expect(vm.gc_runs < 20);
+    }
+}

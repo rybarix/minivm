@@ -202,9 +202,10 @@ test "closure: make_closure charges a fuel per capture" {
         },
         .constants = &constants,
     }, false);
-    vm.fuel = 5 + 2;
+    // Plus the heap work of allocating the closure (no collection here).
+    vm.fuel = 1000;
     try vm.run(0, &.{});
-    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(5 + 2 + vm.heap.work, 1000 - vm.fuel);
 }
 
 test "closure and cell traps" {

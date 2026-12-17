@@ -307,13 +307,17 @@ test "vm map instructions charge fuel for hashing, probing and comparing" {
     const total = 8 + 5 + 5 + (5 + 1) + (5 + 1 + 5);
     var tv: TestVm = .{};
     const vm = try tv.init(mapProgram(&code, 1), false);
-    vm.fuel = total;
+    // Plus the heap work of allocating the map, its storage and the strings.
+    vm.fuel = 1000;
     try vm.run(0, &.{});
     try t.expectEqual(1, vm.results().?[0].integer);
-    try t.expectEqual(0, vm.fuel);
+    const work = vm.heap.work;
+    try t.expectEqual(total + work, 1000 - vm.fuel);
 
     vm.reset();
-    vm.fuel = total - 2; // 1 short is the ret's fuel: 2 short runs out in the get
+    // 1 short is the ret's fuel: 2 short runs out in the get, which
+    // allocates nothing, so all the heap work came before it.
+    vm.fuel = total + work - 2;
     try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{}));
     try t.expectEqual(6, vm.trapIp().?); // the map_get, comparing
 }
@@ -387,10 +391,12 @@ test "builtin std.map.keys pays for deleted entries it walks past" {
     for (0..10) |i| try vm.mapSet(m, int(@intCast(i)), int(0));
     for (0..9) |i| try t.expect(try map.delete(&vm.heap, m, int(@intCast(i)), meter));
 
-    // One key left, but iterating walks all 10 entries: 3 instructions + 10.
-    vm.fuel = 3 + 10;
+    // One key left, but iterating walks all 10 entries: 3 instructions + 10,
+    // plus the heap work of allocating the keys array.
+    const before = vm.heap.work;
+    vm.fuel = 1000;
     try vm.run(0, &.{.{ .map = m }});
-    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(3 + 10 + (vm.heap.work - before), 1000 - vm.fuel);
     try t.expectEqual(1, try vm.arrayLen(vm.results().?[0].array));
 }
 
@@ -462,8 +468,10 @@ test "vm map growth pays for every entry it walks, deleted ones included" {
     const h13 = try map.hash(&vm.heap, int(13), meter) & 7;
     const probes: u64 = if (h1 == h13) 2 else 1;
     const total = 5 + 4 + probes;
-    vm.fuel = total;
+    // Plus the heap work of allocating the grown storage.
+    const before = vm.heap.work;
+    vm.fuel = 1000;
     try vm.run(0, &.{.{ .map = m }});
-    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(total + (vm.heap.work - before), 1000 - vm.fuel);
     try t.expectEqual(2, try vm.mapLen(m));
 }

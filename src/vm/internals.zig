@@ -707,9 +707,13 @@ pub const Vm = struct {
     pins: []Value = &.{},
     /// The host call a SUSPENDED VM is waiting on.
     pending: PendingHostCall = .{},
-    /// Instructions the guest may still execute. Each one costs 1.
-    /// At 0 the run traps with OutOfFuel before executing the next instruction.
+    /// Instructions the guest may still execute. Each one costs 1, plus the
+    /// work it makes the heap do (`chargeHeapWork`) and, for some, the
+    /// bytes or values it handles. At 0 the run traps with OutOfFuel before
+    /// executing the next instruction.
     fuel: u64 = @import("std").math.maxInt(u64),
+    /// `heap.work` when heap work was last charged.
+    heap_work_charged: u64 = 0,
 
     state: State = .ready,
     /// ip of the instruction that trapped. Only meaningful when trapped.
@@ -866,6 +870,8 @@ pub const Vm = struct {
         if (first) |f| vm.stack[0] = f;
         @memmove(vm.stack[lead..][0..args.len], args);
         vm.sp = lead + args.len;
+        // What the host did between runs isn't the guest's work.
+        vm.heap_work_charged = vm.heap.work;
         // The entry frame's return_ip is never used: ret from it finishes the run.
         try vm.pushFrame(entry.locals_count, entry.max_operands, entry.arity, entry.return_count, 0);
         vm.ip = entry.entry_ip;
@@ -1287,6 +1293,7 @@ pub const Vm = struct {
     /// end, so the operands a handler popped are still roots while it runs.
     fn collectNow(vm: *Vm) VmTrapError!void {
         var wl = gc.Worklist.init(vm.gc_worklist);
+        defer vm.heap.work +%= wl.work;
         gc.markAll(&vm.heap, &.{ vm.stack[0..vm.sp], vm.pins }, &wl) catch return VmTrapError.IllegalRef;
         gc.sweep(&vm.heap) catch return VmTrapError.IllegalRef;
         vm.gc_runs += 1;
@@ -1758,7 +1765,21 @@ pub const Vm = struct {
                 vm.trap_ip = ip;
                 return err;
             };
+            vm.chargeHeapWork();
         }
+    }
+
+    /// Charges the heap work (`Heap.work`) done since the last charge. It's
+    /// charged after the instruction that did it, like `chargeFuel`: if
+    /// there wasn't enough fuel, it drops to 0 and the next instruction
+    /// traps. So fuel bounds a run's work, give or take one instruction's
+    /// allocation and collection, which the heap's size bounds. Work the
+    /// host API does during a host call is the guest's too.
+    fn chargeHeapWork(vm: *Vm) void {
+        const work = vm.heap.work -% vm.heap_work_charged;
+        if (work == 0) return;
+        vm.heap_work_charged = vm.heap.work;
+        vm.fuel -|= work;
     }
 
     fn step(vm: *Vm) VmTrapError!void {

@@ -173,15 +173,18 @@ test "vm string instructions charge fuel per byte" {
     // push "hello" (5), push "hello" (5), eq (5), ret: 4 instructions + 15.
     var tv: TestVm = .{};
     const vm = try tv.init(stringProgram(&.{ s0, s0, eq, ret }, &.{"hello"}), false);
-    vm.fuel = 4 + 15;
+    // Plus the heap work of allocating two strings.
+    vm.fuel = 1000;
     try vm.run(0, &.{});
-    try t.expectEqual(0, vm.fuel);
+    const two_strings = vm.heap.work;
+    try t.expectEqual(4 + 15 + two_strings, 1000 - vm.fuel);
 
     // concat of two 5-byte strings costs 1 + 10. With 9 left for its copy
-    // (3 instructions and 10 bytes of pushes before it), it traps there.
+    // (3 instructions, 10 bytes and two strings' heap work of pushes before
+    // it), it traps there.
     tv = .{};
     const vm2 = try tv.init(stringProgram(&.{ s0, s0, concat, ret }, &.{"hello"}), false);
-    vm2.fuel = 3 + 10 + 9;
+    vm2.fuel = 3 + 10 + two_strings + 9;
     try t.expectError(VmTrapError.OutOfFuel, vm2.run(0, &.{}));
     try t.expectEqual(2, vm2.trapIp().?);
 }

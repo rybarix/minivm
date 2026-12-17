@@ -111,12 +111,15 @@ test "builtin std.array.slice works like JavaScript's slice" {
             for ([_]i64{ 10, 20, 30, 40 }) |x| try vm.arrayPush(source, .{ .integer = x });
             _ = try vm.arrayNew(8); // garbage, so a collection has something to free
 
-            vm.fuel = 5 + case.expected.len; // 5 instructions, 1 per element copied
+            // 5 instructions, 1 per element copied, plus the heap work of
+            // allocating the slice (and collecting, under stress).
+            const before = vm.heap.work;
+            vm.fuel = 1000;
             vm.run(0, &.{ .{ .array = source }, .{ .integer = case.start }, .{ .integer = case.end } }) catch |e| {
                 std.debug.print("slice({d}, {d}), gc_stress={}\n", .{ case.start, case.end, gc_stress });
                 return e;
             };
-            try t.expectEqual(0, vm.fuel);
+            try t.expectEqual(5 + case.expected.len + (vm.heap.work - before), 1000 - vm.fuel);
             if (gc_stress) try t.expect(vm.gc_runs > 0);
 
             const out = vm.results().?[0].array;

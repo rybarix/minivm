@@ -39,6 +39,9 @@ pub const Worklist = struct {
     len: usize = 0,
     /// A gray block didn't fit, so the worklist doesn't hold every gray block.
     overflowed: bool = false,
+    /// Work `mark` did, in `Heap.work` units: a root, block or slot visited.
+    /// It can't add to `heap.work` itself, since it only reads the heap.
+    work: u64 = 0,
 
     pub fn init(items: []Ref) Worklist {
         return .{ .items = items };
@@ -73,6 +76,7 @@ pub fn markAll(heap: *const Heap, root_sets: []const []const Value, wl: *Worklis
     wl.overflowed = false;
 
     for (root_sets) |roots| {
+        wl.work +%= roots.len;
         for (roots) |root| {
             try shadeValue(heap, wl, root);
         }
@@ -112,6 +116,7 @@ fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
 
 /// Shades every block `ref`'s block points to, then turns it black.
 fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
+    wl.work +%= 1;
     const h = try header(heap, ref);
     switch (h.kind) {
         // An array object points to its storage block (if it has one).
@@ -126,6 +131,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
         .values => {
             const bytes = heap.payload(ref) catch return GcError.IllegalRef;
             const slots: []const Slot = @ptrCast(bytes[0 .. bytes.len - bytes.len % @sizeOf(Slot)]);
+            wl.work +%= slots.len;
             for (slots) |slot| {
                 const value = slot.decode() catch return GcError.IllegalRef;
                 try shadeValue(heap, wl, value);
@@ -143,6 +149,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
         // A closure points to whatever it captured, a cell to its value.
         .closure => {
             const slots = closure.capturesOf(heap, ref) catch return GcError.IllegalRef;
+            wl.work +%= slots.len;
             for (slots) |slot| {
                 const value = slot.decode() catch return GcError.IllegalRef;
                 try shadeValue(heap, wl, value);
@@ -165,6 +172,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
 fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) GcError!void {
     var start: u32 = 0;
     while (start < heap.top) {
+        wl.work +%= 1;
         // Can't overflow: start < top <= capacity, all multiples of 8, and
         // capacity <= maxInt(u32) rounded down. header() rejects a ref past top.
         const ref = Ref.toRef(start + heap_mod.header_len);
@@ -187,6 +195,7 @@ pub fn sweep(heap: *Heap) GcError!void {
     var run_start: u32 = 0;
 
     while (start < heap.top) {
+        heap.work +%= 1;
         // Can't overflow: see scanGrayBlocks.
         const h = try header(heap, Ref.toRef(start + heap_mod.header_len));
         const len = h.len;
