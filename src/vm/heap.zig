@@ -16,8 +16,13 @@ const std = @import("std");
 /// A heap object: the offset of a block's payload. Never 0 for a real
 /// object, since every payload comes after its block's header. A distinct
 /// type, so an ip, an index or an integer can't be passed as a ref by mistake.
-pub const Ref = struct {
+/// Extern, so heap objects can hold one: any 4 bytes are a Ref, and every use
+/// checks it (see `header`).
+pub const Ref = extern struct {
     i: u32,
+
+    /// No object. A heap object stores it where it has no block yet.
+    pub const none: Ref = .{ .i = 0 };
 
     pub fn toRef(i: u32) Ref {
         return .{ .i = i };

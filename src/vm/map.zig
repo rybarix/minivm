@@ -63,9 +63,9 @@ const MapObject = extern struct {
     /// Index slots: a power of two, at least 2 * cap, or 0 when cap is 0.
     /// Then at least half the slots are empty, so every probe ends.
     index_cap: u32,
-    /// Ref offsets of the `values` and `table` blocks, 0 when cap is 0.
-    slots: u32,
-    table: u32, // Ref to table
+    /// The `values` and `table` blocks, `Ref.none` when cap is 0.
+    slots: Ref,
+    table: Ref,
     _reserved: [2]u32,
 };
 
@@ -208,8 +208,8 @@ pub fn rebuild(heap: *const Heap, ref: Ref, g: Growth, new_slots: Ref, new_table
         .used = 0,
         .cap = g.cap,
         .index_cap = g.index_cap,
-        .slots = new_slots.offset(),
-        .table = new_table.offset(),
+        .slots = new_slots,
+        .table = new_table,
         ._reserved = @splat(0),
     };
     const dst = try storage(heap, &fresh);
@@ -249,7 +249,7 @@ pub fn rebuild(heap: *const Heap, ref: Ref, g: Growth, new_slots: Ref, new_table
 pub fn storageRefs(heap: *const Heap, ref: Ref) HeapError![2]?Ref {
     const obj = try object(heap, ref);
     if (obj.cap == 0) return .{ null, null };
-    return .{ Ref.toRef(obj.slots), Ref.toRef(obj.table) };
+    return .{ obj.slots, obj.table };
 }
 
 // --- hashing and equality ---
@@ -354,7 +354,7 @@ fn object(heap: *const Heap, ref: Ref) HeapError!*MapObject {
     const obj: *MapObject = @ptrCast(payload.ptr);
     if (obj.count > obj.used or obj.used > obj.cap or obj.cap > max_cap) return HeapError.IllegalRef;
     if (obj.cap == 0) {
-        if (obj.index_cap != 0 or obj.slots != 0 or obj.table != 0) return HeapError.IllegalRef;
+        if (obj.index_cap != 0 or !obj.slots.eql(.none) or !obj.table.eql(.none)) return HeapError.IllegalRef;
     } else if (obj.index_cap < 2 * obj.cap or !std.math.isPowerOfTwo(obj.index_cap)) {
         return HeapError.IllegalRef;
     }
@@ -364,15 +364,13 @@ fn object(heap: *const Heap, ref: Ref) HeapError!*MapObject {
 /// The checked storage of a map with `cap > 0`: blocks of the right kinds,
 /// big enough for its capacities.
 fn storage(heap: *const Heap, obj: *const MapObject) HeapError!Storage {
-    const slots_ref = Ref.toRef(obj.slots);
-    if ((try heap.header(slots_ref)).kind != .values) return HeapError.IllegalRef;
-    const slot_bytes = try heap.payload(slots_ref);
+    if ((try heap.header(obj.slots)).kind != .values) return HeapError.IllegalRef;
+    const slot_bytes = try heap.payload(obj.slots);
     const n_slots = @as(usize, obj.cap) * 2;
     if (slot_bytes.len < n_slots * @sizeOf(Slot)) return HeapError.IllegalRef;
 
-    const table_ref = Ref.toRef(obj.table);
-    if ((try heap.header(table_ref)).kind != .table) return HeapError.IllegalRef;
-    const table_bytes = try heap.payload(table_ref);
+    if ((try heap.header(obj.table)).kind != .table) return HeapError.IllegalRef;
+    const table_bytes = try heap.payload(obj.table);
     const n_u32 = @as(usize, obj.cap) + obj.index_cap;
     if (table_bytes.len < n_u32 * @sizeOf(u32)) return HeapError.IllegalRef;
 

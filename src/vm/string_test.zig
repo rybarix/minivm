@@ -55,7 +55,7 @@ test "string ops reject refs to anything else" {
     const arr = try @import("./array.zig").new(&heap, 2);
     try t.expectError(error.IllegalRef, string.len(&heap, arr));
     try t.expectError(error.IllegalRef, string.bytes(&heap, arr));
-    try t.expectError(error.IllegalRef, string.len(&heap, heap_mod.Ref.toRef(0)));
+    try t.expectError(error.IllegalRef, string.len(&heap, heap_mod.Ref.none));
 
     // A corrupted object: more code points than bytes, or bytes past its block.
     const ref = try string.alloc(&heap, 4, 4);

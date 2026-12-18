@@ -30,8 +30,8 @@ const ArrayObject = extern struct {
     len: u32,
     /// Slots in the storage block.
     cap: u32,
-    /// The `values` block's ref offset; 0 when `cap == 0` (no storage yet).
-    storage: u32,
+    /// The `values` block, `Ref.none` when `cap == 0` (no storage yet).
+    storage: Ref,
     _reserved: u32,
 };
 
@@ -47,7 +47,7 @@ pub fn new(heap: *Heap, capacity: u32) ArrayError!Ref {
     if (capacity > 0) {
         const storage = try allocStorage(heap, capacity);
         const obj = try object(heap, ref);
-        obj.storage = storage.offset();
+        obj.storage = storage;
         obj.cap = capacity;
     }
     return ref;
@@ -88,9 +88,9 @@ pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
         const storage = try allocStorage(heap, std.math.cast(u32, new_cap) orelse
             return ArrayError.HeapExhausted);
 
-        const new_slots = try storageSlots(heap, storage.offset(), @intCast(new_cap));
+        const new_slots = try storageSlots(heap, storage, @intCast(new_cap));
         @memmove(new_slots[0..obj.len], old_slots[0..obj.len]);
-        obj.storage = storage.offset();
+        obj.storage = storage;
         obj.cap = @intCast(new_cap);
     }
 
@@ -103,7 +103,7 @@ pub fn push(heap: *Heap, ref: Ref, value: Value) ArrayError!void {
 pub fn storageOf(heap: *const Heap, ref: Ref) ArrayError!?Ref {
     const obj = try object(heap, ref);
     if (obj.cap == 0) return null;
-    return Ref.toRef(obj.storage);
+    return obj.storage;
 }
 
 /// Removes and returns the last element.
@@ -137,7 +137,7 @@ fn object(heap: *const Heap, ref: Ref) ArrayError!*ArrayObject {
 
     const obj: *ArrayObject = @ptrCast(bytes.ptr);
     if (obj.len > obj.cap) return ArrayError.IllegalRef;
-    if ((obj.cap == 0) != (obj.storage == 0)) return ArrayError.IllegalRef;
+    if ((obj.cap == 0) != obj.storage.eql(.none)) return ArrayError.IllegalRef;
     return obj;
 }
 
@@ -147,9 +147,8 @@ fn slots(heap: *const Heap, obj: *const ArrayObject) ArrayError![]Slot {
     return storageSlots(heap, obj.storage, obj.cap);
 }
 
-/// The first `count` Slots of the `values` block at `offset`, checked.
-fn storageSlots(heap: *const Heap, offset: u32, count: u32) ArrayError![]Slot {
-    const ref = Ref.toRef(offset);
+/// The first `count` Slots of the `values` block `ref`, checked.
+fn storageSlots(heap: *const Heap, ref: Ref, count: u32) ArrayError![]Slot {
     if ((try heap.header(ref)).kind != .values) return ArrayError.IllegalRef;
     const bytes = try heap.payload(ref);
     if (bytes.len / @sizeOf(Slot) < count) return ArrayError.IllegalRef;
