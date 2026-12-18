@@ -33,6 +33,12 @@
 // resets the VM and kills every GuestFunction. Guest cells can't leave the
 // VM: as a result, or as an argument to a host function (which ends the run
 // with a HostError trap), they throw a TypeError.
+//
+// Each VM gets its own wasm instance, with its own memory, so a bug in one
+// VM can't reach another. If anything escapes the wasm code (a panic is a
+// wasm trap), the instance's state can't be trusted: the VM is "crashed",
+// and every later use of it throws MiniVmError Crashed. Dispose it and
+// create a new one.
 
 const SLOT = 16;
 const MAX_VALUES = 255; // most arguments a call can have
@@ -95,8 +101,8 @@ export class MiniVmTrap extends Error {
 
 /** A call the VM rejected (a bad module, a run while one is suspended...). */
 export class MiniVmError extends Error {
-  constructor(code, message) {
-    super(message ?? code);
+  constructor(code, message, cause) {
+    super(message ?? code, cause === undefined ? undefined : { cause });
     this.name = "MiniVmError";
     this.code = code;
   }
@@ -213,7 +219,7 @@ export class GuestFunction {
   release() {
     if (this.#released) return;
     this.#released = true;
-    this.#vm.rt.pins.unregister(this);
+    pins.unregister(this);
     this.#vm.unpin(this.#handle, this.#epoch);
   }
 
@@ -229,35 +235,67 @@ export class GuestFunction {
   }
 }
 
-/** Loads minivm.wasm from a path, URL or bytes (by default, the file next to this one). */
+// A GuestFunction JS forgot frees its pin.
+const pins = new FinalizationRegistry(({ vm, handle, epoch }) => vm.unpin(handle, epoch));
+
+/** Loads minivm.wasm from a path, URL or bytes (by default, the file next to
+ * this one). It's compiled once, and each VM instantiates it. */
 export async function loadMiniVm(wasm = new URL("./minivm.wasm", import.meta.url)) {
   let bytes = wasm;
   if (!(wasm instanceof Uint8Array || wasm instanceof ArrayBuffer)) {
     const { readFile } = await import("node:fs/promises");
     bytes = await readFile(wasm);
   }
-  const vms = new Map(); // VM pointer -> MiniVm, for routing host calls
-  const { instance } = await WebAssembly.instantiate(bytes, {
-    env: {
-      minivm_host_call: (ctx, vm, index, args, nargs, results, nresults) =>
-        vms.get(u32(vm))?._hostCall(index, u32(args), nargs, u32(results), nresults) ?? HOST_FAILED,
-    },
-  });
-  const rt = new Runtime(instance.exports, vms);
-  return { createVm: (options) => rt.createVm(options) };
+  const module = await WebAssembly.compile(bytes);
+  return { createVm: (options) => new Runtime(module).createVm(options) };
 }
 
+/** One wasm instance, which holds one VM. */
 class Runtime {
-  constructor(exports, vms) {
-    this.x = exports;
-    this.vms = vms;
-    // A GuestFunction JS forgot frees its pin.
-    this.pins = new FinalizationRegistry(({ vm, handle, epoch }) => vm.unpin(handle, epoch));
+  constructor(module) {
+    this.vm = null; // set once created
+    this.crash = null; // what escaped the wasm code, once something has
+    const instance = new WebAssembly.Instance(module, {
+      env: {
+        minivm_host_call: (ctx, vm, index, args, nargs, results, nresults) => {
+          const out = this.vm !== null && u32(vm) === this.vm.ptr
+            ? this.vm._hostCall(index, u32(args), nargs, u32(results), nresults)
+            : HOST_FAILED;
+          // The host function crashed the instance (say, through chargeFuel).
+          // Unwind the guest instead of letting it run on.
+          if (this.crash !== null) throw this.crash;
+          return out;
+        },
+      },
+    });
+    this.memory = instance.exports.memory;
+    // Every export, guarded: nothing runs on a crashed instance.
+    this.x = {};
+    for (const [name, f] of Object.entries(instance.exports)) {
+      if (typeof f !== "function") continue;
+      this.x[name] = (...args) => {
+        this.alive();
+        try {
+          return f(...args);
+        } catch (e) {
+          this.crash ??= e;
+          throw this.crashed();
+        }
+      };
+    }
+  }
+
+  alive() {
+    if (this.crash !== null) throw this.crashed();
+  }
+
+  crashed() {
+    return new MiniVmError("Crashed", "the VM crashed, dispose it and create a new one", this.crash);
   }
 
   // Views go stale when wasm memory grows: always make fresh ones.
-  dv() { return new DataView(this.x.memory.buffer); }
-  u8() { return new Uint8Array(this.x.memory.buffer); }
+  dv() { return new DataView(this.memory.buffer); }
+  u8() { return new Uint8Array(this.memory.buffer); }
 
   alloc(len) {
     const ptr = u32(this.x.minivm_alloc(len));
@@ -294,35 +332,26 @@ class Runtime {
     dv.setUint32(scratch + 8, gcWorklistSize, true);
     dv.setUint32(scratch + 12, pinCount, true);
     const size = u32(this.x.minivm_buffer_size(scratch, memory));
-    let buffer = 0;
-    try {
-      buffer = this.alloc(size); // throws for a size that saturated
-      const ptr = u32(this.x.minivm_create(buffer, size, scratch));
-      if (ptr === 0) throw new MiniVmError("OutOfMemory", "buffer too small");
-      const vm = new MiniVm(this, ptr, buffer, size, scratch, scratchLen);
-      this.vms.set(ptr, vm);
-      if (fuel !== undefined) this.x.minivm_set_fuel(ptr, fuel);
-      if (gcStress) this.x.minivm_set_gc_stress(ptr, 1);
-      vm.setHost(host);
-      return vm;
-    } catch (e) {
-      if (buffer !== 0) this.x.minivm_free(buffer, size);
-      this.x.minivm_free(scratch, scratchLen);
-      throw e;
-    }
+    // Nothing to free on failure: the instance goes with it.
+    const buffer = this.alloc(size); // throws for a size that saturated
+    const ptr = u32(this.x.minivm_create(buffer, size, scratch));
+    if (ptr === 0) throw new MiniVmError("OutOfMemory", "buffer too small");
+    const vm = new MiniVm(this, ptr, scratch);
+    this.vm = vm;
+    if (fuel !== undefined) this.x.minivm_set_fuel(ptr, fuel);
+    if (gcStress) this.x.minivm_set_gc_stress(ptr, 1);
+    vm.setHost(host);
+    return vm;
   }
 }
 
 class MiniVm {
-  constructor(rt, ptr, buffer, size, scratch, scratchLen) {
+  constructor(rt, ptr, scratch) {
     this.rt = rt;
     this.x = rt.x;
     this.ptr = ptr;
-    this.buffer = buffer;
-    this.size = size;
     this.scratch = scratch; // MAX_VALUES slots for arguments and results
     this.tmp = scratch + MAX_VALUES * SLOT; // 4 slots for API calls
-    this.scratchLen = scratchLen;
     this.hostByName = {}; // what setHost got
     this.host = []; // the same functions, by import index
     this.pending = null; // { promise, nresults } while suspended
@@ -334,7 +363,7 @@ class MiniVm {
   /** Whether pins from `epoch` are still this VM's. After a trap they
    * aren't: the next run resets. */
   owns(epoch) {
-    return this.ptr !== 0 && epoch === this.epoch && this.state !== "trapped";
+    return this.ptr !== 0 && this.rt.crash === null && epoch === this.epoch && this.state !== "trapped";
   }
 
   /** Frees a pin, unless the VM wiped it already. */
@@ -351,6 +380,7 @@ class MiniVm {
 
   alive() {
     if (this.ptr === 0) throw new MiniVmError("Disposed", "the VM was disposed");
+    this.rt.alive();
   }
 
   /** Installs a module (Uint8Array). Throws MiniVmError if it's malformed,
@@ -421,7 +451,13 @@ class MiniVm {
     return this.imported.filter((imp, i) => !imp.name.startsWith("std.") && this.host[i] === undefined).map((imp) => imp.name);
   }
 
-  get state() { return this.ptr === 0 ? "disposed" : STATES[this.x.minivm_state(this.ptr)]; }
+  /** "ready", "running", "suspended", "finished", "trapped", "crashed" or
+   * "disposed". */
+  get state() {
+    if (this.ptr === 0) return "disposed";
+    if (this.rt.crash !== null) return "crashed";
+    return STATES[this.x.minivm_state(this.ptr)];
+  }
   /** Instructions left, a BigInt (2n ** 64n - 1n when unlimited). */
   get fuel() { this.alive(); return BigInt.asUintN(64, this.x.minivm_get_fuel(this.ptr)); }
   /** A number, a BigInt, or Infinity for no limit. */
@@ -439,16 +475,15 @@ class MiniVm {
     this.pending = null;
   }
 
-  /** Frees the VM's wasm memory. The VM can't be used afterwards, and
-   * disposing again does nothing. A suspended run ends: it rejects with
-   * MiniVmError Disposed once its host Promise settles. Refused from inside
-   * a host function, where the guest still runs on this memory. */
+  /** Lets go of the VM's wasm instance, and with it its memory. The VM
+   * can't be used afterwards, and disposing again does nothing. A suspended
+   * run ends: it rejects with MiniVmError Disposed once its host Promise
+   * settles. Refused from inside a host function, where the guest still
+   * runs on this memory. A crashed VM can always be disposed. */
   dispose() {
     if (this.ptr === 0) return;
     if (this.state === "running") throw new MiniVmError("NotReady", "can't dispose a VM from its own host function");
-    this.rt.vms.delete(this.ptr);
-    this.x.minivm_free(this.scratch, this.scratchLen);
-    this.x.minivm_free(this.buffer, this.size);
+    this.rt.vm = null;
     this.ptr = 0;
     this.pending = null;
   }
@@ -712,7 +747,7 @@ class MiniVm {
         this.check(this.x.minivm_pin(this.ptr, this.tmp, this.tmp + SLOT));
         const handle = this.rt.dv().getUint32(this.tmp + SLOT, true);
         const fn = new GuestFunction(this, handle, this.epoch, bits);
-        this.rt.pins.register(fn, { vm: this, handle, epoch: this.epoch }, fn);
+        pins.register(fn, { vm: this, handle, epoch: this.epoch }, fn);
         copies.set(key, fn);
         return fn;
       }

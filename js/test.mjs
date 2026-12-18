@@ -227,13 +227,51 @@ test("dispose ends a suspended run, and disposing twice does nothing", async () 
   release([1, 2]);
   await assert.rejects(run, (e) => e instanceof MiniVmError && e.code === "Disposed");
   assert.throws(() => vm.load(fetchProgram), (e) => e.code === "Disposed");
+});
 
-  // The allocator wasn't handed the same memory twice.
+test("each VM has its own wasm memory", () => {
   const a = minivm.createVm();
   const b = minivm.createVm();
-  assert.notEqual(a.ptr, b.ptr);
+  assert.notEqual(a.rt.memory, b.rt.memory);
   a.dispose();
   b.dispose();
+});
+
+test("anything escaping the wasm code crashes that VM only", async () => {
+  const add = program([ins("push_const", 0), ins("push_const", 1), ins("add"), ins("ret")], { constants: [2, 40] });
+  const other = minivm.createVm();
+  other.load(add);
+  const vm = minivm.createVm({ host: { "app.fetch": () => [0, 0] } });
+  vm.load(fetchProgram);
+  const boom = new Error("boom");
+  // What the wrapper does if its own code throws on the way out of wasm
+  // (a stack overflow, say). The guest is mid-instruction when it unwinds.
+  vm._hostCall = () => { throw boom; };
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmError && e.code === "Crashed" && e.cause === boom);
+  assert.equal(vm.state, "crashed");
+  await assert.rejects(vm.run(), (e) => e instanceof MiniVmError && e.code === "Crashed");
+  for (const use of [() => vm.load(add), () => vm.reset(), () => vm.fuel, () => vm.chargeFuel(1), () => vm.imports]) {
+    assert.throws(use, (e) => e instanceof MiniVmError && e.code === "Crashed");
+  }
+  assert.deepEqual(await other.run(), [42]);
+  vm.dispose();
+  assert.equal(vm.state, "disposed");
+  other.dispose();
+});
+
+test("a host function that crashes its VM stops the guest", async () => {
+  const vm = minivm.createVm({
+    host: {
+      "app.fetch": () => {
+        vm.rt.crash = new Error("simulated trap"); // as if a nested export call trapped
+        return [0, 0];
+      },
+    },
+  });
+  vm.load(fetchProgram);
+  await assert.rejects(vm.run(), (e) => e.code === "Crashed" && e.cause.message === "simulated trap");
+  assert.equal(vm.state, "crashed");
+  vm.dispose();
 });
 
 test("fuel is a u64: unlimited by default, checked when set", async () => {
@@ -256,23 +294,23 @@ test("sizes must be u32s", () => {
   assert.throws(() => minivm.createVm({ memory: 2 ** 32 - 1 }), (e) => e.code === "OutOfMemory");
 });
 
-test("VMs above 2 GiB of wasm memory work", async () => {
-  // A wasm32 pointer at or above 2^31 reaches JS as a negative i32. Its own
-  // instance, so the memory goes away with it.
-  const big = await loadMiniVm(wasmPath);
-  const vms = [];
-  let vm;
-  do {
-    vm = big.createVm({ memory: 2 ** 27, host: { "app.add": (a, b) => a + b } });
-    vms.push(vm);
-  } while (vm.ptr < 2 ** 31);
-  vm.load(program([ins("push_const", 0), ins("push_const", 1), ins("call_import", 0), ins("ret")], {
-    constants: [2, 40],
-    imports: [{ name: "app.add", arity: 2, returnCount: 1 }],
+test("pointers above 2 GiB of wasm memory work", async () => {
+  // A wasm32 pointer at or above 2^31 reaches JS as a negative i32. Once
+  // the memory is past 2 GiB, the wrapper's own allocations (the module,
+  // strings going in) land up there.
+  const vm = minivm.createVm({ host: { "app.echo": (s) => s + "!" } });
+  vm.rt.memory.grow(2 ** 15); // 2 GiB of 64 KiB pages
+  const p = vm.rt.alloc(1);
+  assert.ok(p >= 2 ** 31);
+  vm.x.minivm_free(p, 1);
+  // fn(s) { return echo(s) }
+  vm.load(encodeModule({
+    code: [ins("load_local", 0), ins("call_import", 0), ins("ret")],
+    imports: [{ name: "app.echo", arity: 1, returnCount: 1 }],
+    functions: [{ entryIp: 0, arity: 1, returnCount: 1, maxOperands: 1 }],
   }));
-  assert.deepEqual(await vm.run(), [42]); // the host call found its VM
-  assert.ok(vm.heapSize > 0);
-  for (const v of vms) v.dispose();
+  assert.deepEqual(await vm.run(0, ["hi"]), ["hi!"]);
+  vm.dispose();
 });
 
 test("arrays cross run as arguments and results", async () => {
