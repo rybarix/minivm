@@ -242,6 +242,10 @@ export fn minivm_create(buffer: [*]u8, len: usize, config: ?*const Config) ?*Ins
     const frames = a.alloc(Frame, c.frame_count) catch return null;
     const worklist = a.alloc(Ref, c.gc_worklist_size) catch return null;
     const pins = a.alloc(Value, c.pin_count) catch return null;
+    // The buffer's bytes are whatever the host left there, and a Value with
+    // a garbage tag is undefined behaviour. The VM never reads the stack
+    // above sp, but one stray read must find a valid value.
+    @memset(stack, Value.nilValue());
     @memset(pins, Value.nilValue());
 
     inst.* = .{

@@ -676,6 +676,9 @@ const PendingHostCall = struct {
 pub const Vm = struct {
     ip: u32 = 0,
     program: LoadedProgram = .{},
+    /// Locals and operands of every frame. Must hold valid Values (all nil
+    /// is fine). The VM only reads below sp, but the contents must never be
+    /// undefined memory.
     stack: []Value,
     sp: usize = 0,
     frames: []Frame,
