@@ -756,6 +756,10 @@ pub const Vm = struct {
         const operand_base = stdMathCast(u32, base + locals_count) orelse return VmTrapError.StackOverflow;
         const operand_end = stdMathCast(u32, base + needed) orelse return VmTrapError.StackOverflow;
 
+        // Clearing the non-argument locals is up to 65,535 slots of work
+        // for one instruction: a fuel per slot, before anything changes.
+        try vm.chargeWork(locals_count - arg_count);
+
         vm.frames[vm.fp] = Frame{
             .base = base_u32,
             .return_ip = return_ip,
@@ -877,7 +881,15 @@ pub const Vm = struct {
         // What the host did between runs isn't the guest's work.
         vm.heap_work_charged = vm.heap.work;
         // The entry frame's return_ip is never used: ret from it finishes the run.
-        try vm.pushFrame(entry.locals_count, entry.max_operands, entry.arity, entry.return_count, 0);
+        // A frame that doesn't fit, or fuel that can't pay for clearing its
+        // locals, is the guest's trap at its first instruction, as a `call`
+        // to it would be. (Not a rejection: the arguments are already over
+        // the last run's results.)
+        vm.pushFrame(entry.locals_count, entry.max_operands, entry.arity, entry.return_count, 0) catch |err| {
+            vm.state = .trapped;
+            vm.trap_ip = entry.entry_ip;
+            return err;
+        };
         vm.ip = entry.entry_ip;
         vm.state = .running;
 

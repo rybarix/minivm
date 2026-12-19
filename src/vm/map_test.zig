@@ -302,9 +302,10 @@ test "vm maps keep their keys and values alive through collections" {
 test "vm map instructions charge fuel for hashing, probing and comparing" {
     // map_new, dup, push "apple", push 1, map_set, push "apple", map_get, ret
     const code = [_]Instruction{ map_new, dup, s0, k0, map_set, s0, map_get, ret };
-    // 8 instructions, plus: two pushes of "apple" (5 each), the set (hash 5,
-    // one probe), the get (hash 5, one probe, and 5 comparing two copies).
-    const total = 8 + 5 + 5 + (5 + 1) + (5 + 1 + 5);
+    // 8 instructions, plus: clearing the entry frame's local (1), two
+    // pushes of "apple" (5 each), the set (hash 5, one probe), the get
+    // (hash 5, one probe, and 5 comparing two copies).
+    const total = 8 + 1 + 5 + 5 + (5 + 1) + (5 + 1 + 5);
     var tv: TestVm = .{};
     const vm = try tv.init(mapProgram(&code, 1), false);
     // Plus the heap work of allocating the map, its storage and the strings.

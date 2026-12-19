@@ -453,6 +453,64 @@ test "vm comparison drives if_false_goto" {
 
 // --- calls and returns ---
 
+test "vm call charges a fuel per local it clears" {
+    // main() { f(0); f(0); halt }   f(a) { var b, c, d, e }: clears 4 locals.
+    const program: Program = .{
+        .code = &.{ k0, call1, k0, call1, halt, ret },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 1, .return_count = 0 },
+            .{ .entry_ip = 5, .arity = 1, .locals_count = 5, .max_operands = 0, .return_count = 0 },
+        },
+        .constants = &.{.{ .integer = 0 }},
+    };
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+
+    // 7 instructions and 2 * 4 cleared locals.
+    var vm = Vm{ .stack = &stack, .frames = &frames, .fuel = 15, .program = try loadProgram(program) };
+    try vm.run(0, &.{});
+    try t.expectEqual(0, vm.fuel);
+
+    // The first call has 3 fuel left for its 4 locals: it traps before
+    // pushing the frame.
+    vm = .{ .stack = &stack, .frames = &frames, .fuel = 5, .program = try loadProgram(program) };
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(0, &.{}));
+    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(1, vm.trapIp().?);
+    try t.expectEqual(1, vm.fp);
+}
+
+test "vm entry frame that can't be pushed traps at its first instruction" {
+    // f0() {}   f1(a) { var b..i }: 9 locals, more than the stack holds.
+    const program: Program = .{
+        .code = &.{ ret, nop, ret },
+        .functions = &.{
+            .{ .entry_ip = 0, .arity = 0, .locals_count = 0, .max_operands = 0, .return_count = 0 },
+            .{ .entry_ip = 2, .arity = 1, .locals_count = 9, .max_operands = 0, .return_count = 0 },
+            .{ .entry_ip = 2, .arity = 0, .locals_count = 3, .max_operands = 0, .return_count = 0 },
+        },
+    };
+    var stack: [8]Value = undefined;
+    var frames: [2]Frame = undefined;
+
+    // After a finished run, the argument would have taken the place of its
+    // results: a trap, so `results` doesn't hand it back as one.
+    var vm = Vm{ .stack = &stack, .frames = &frames, .program = try loadProgram(program) };
+    try vm.run(0, &.{});
+    try t.expectError(VmTrapError.StackOverflow, vm.run(1, &.{.{ .integer = 7 }}));
+    try t.expectEqual(.trapped, vm.state);
+    try t.expect(vm.results() == null);
+    try t.expectEqual(2, vm.trapIp().?);
+
+    // No fuel to clear the entry frame's locals: the same trap as no fuel
+    // for its first instruction.
+    vm = .{ .stack = &stack, .frames = &frames, .fuel = 2, .program = try loadProgram(program) };
+    try t.expectError(VmTrapError.OutOfFuel, vm.run(2, &.{}));
+    try t.expectEqual(.trapped, vm.state);
+    try t.expectEqual(0, vm.fuel);
+    try t.expectEqual(2, vm.trapIp().?);
+}
+
 test "vm call passes arguments and clears the other locals" {
     // main() { fill(); return id3(10, 20) }
     // fill() leaves 99s in the slots id3's locals reuse later.
