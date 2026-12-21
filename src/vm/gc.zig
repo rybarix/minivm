@@ -14,6 +14,13 @@
 //! set. Once the worklist is empty, a walk over the heap scans every gray
 //! block it finds. So any worklist size is correct, even 0... A small one only
 //! costs extra heap walks.
+//!
+//! Those walks make one mark O(blocks^2 / worklist size) at worst: a list
+//! whose links point to lower addresses, with enough fresh children per
+//! node to fill the worklist, advances one node per walk. So the caller
+//! gives the mark a work budget (`Worklist.budget`), and the mark stops with
+//! OutOfFuel when it runs out. Then the heap is half-marked: `unmark` it,
+//! never sweep it.
 
 const heap_mod = @import("./heap.zig");
 const value_mod = @import("./value.zig");
@@ -31,6 +38,9 @@ pub const GcError = error{
     /// A ref, header or slot that no real object can have. Refs are
     /// VM-internal, so this means a VM bug, caught before any bad access.
     IllegalRef,
+    /// The mark's work went past `Worklist.budget`. The heap is half-marked
+    /// until `unmark`.
+    OutOfFuel,
 };
 
 /// Gray blocks waiting to be scanned.
@@ -42,6 +52,11 @@ pub const Worklist = struct {
     /// Work `mark` did, in `Heap.work` units: a root, block or slot visited.
     /// It can't add to `heap.work` itself, since it only reads the heap.
     work: u64 = 0,
+    /// Most work the mark may do. Each piece (the roots, a block, a block's
+    /// slots) is counted before it's done, and the mark stops instead of
+    /// doing one that takes `work` past this. So `work` can end up above the
+    /// budget by the piece it refused, but the work done never does.
+    budget: u64 = @import("std").math.maxInt(u64),
 
     pub fn init(items: []Ref) Worklist {
         return .{ .items = items };
@@ -61,11 +76,19 @@ pub const Worklist = struct {
         wl.len -= 1;
         return wl.items[wl.len];
     }
+
+    /// Counts `n` units of work, then fails if that's past the budget.
+    /// Saturating, so no amount of work wraps back under it.
+    fn charge(wl: *Worklist, n: u64) GcError!void {
+        wl.work +|= n;
+        if (wl.work > wl.budget) return GcError.OutOfFuel;
+    }
 };
 
 /// Marks every block reachable from `roots` black. Blocks must be white or
 /// black on entry (fresh, or after a sweep); `wl` may hold anything, it's
-/// reset first.
+/// reset first, except `work` and `budget`. OutOfFuel leaves the heap
+/// half-marked, gray blocks included: `unmark` it, don't sweep it.
 pub fn mark(heap: *const Heap, roots: []const Value, wl: *Worklist) GcError!void {
     return markAll(heap, &.{roots}, wl);
 }
@@ -76,7 +99,7 @@ pub fn markAll(heap: *const Heap, root_sets: []const []const Value, wl: *Worklis
     wl.overflowed = false;
 
     for (root_sets) |roots| {
-        wl.work +%= roots.len;
+        try wl.charge(roots.len);
         for (roots) |root| {
             try shadeValue(heap, wl, root);
         }
@@ -116,7 +139,7 @@ fn shadeValue(heap: *const Heap, wl: *Worklist, value: Value) GcError!void {
 
 /// Shades every block `ref`'s block points to, then turns it black.
 fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
-    wl.work +%= 1;
+    try wl.charge(1);
     const h = try header(heap, ref);
     switch (h.kind) {
         // An array object points to its storage block (if it has one).
@@ -131,7 +154,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
         .values => {
             const bytes = heap.payload(ref) catch return GcError.IllegalRef;
             const slots: []const Slot = @ptrCast(bytes[0 .. bytes.len - bytes.len % @sizeOf(Slot)]);
-            wl.work +%= slots.len;
+            try wl.charge(slots.len);
             for (slots) |slot| {
                 const value = slot.decode() catch return GcError.IllegalRef;
                 try shadeValue(heap, wl, value);
@@ -149,7 +172,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
         // A closure points to whatever it captured, a cell to its value.
         .closure => {
             const slots = closure.capturesOf(heap, ref) catch return GcError.IllegalRef;
-            wl.work +%= slots.len;
+            try wl.charge(slots.len);
             for (slots) |slot| {
                 const value = slot.decode() catch return GcError.IllegalRef;
                 try shadeValue(heap, wl, value);
@@ -172,7 +195,7 @@ fn scan(heap: *const Heap, wl: *Worklist, ref: Ref) GcError!void {
 fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) GcError!void {
     var start: u32 = 0;
     while (start < heap.top) {
-        wl.work +%= 1;
+        try wl.charge(1);
         // Can't overflow: start < top <= capacity, all multiples of 8, and
         // capacity <= maxInt(u32) rounded down. header() rejects a ref past top.
         const ref = Ref.toRef(start + heap_mod.header_len);
@@ -180,6 +203,19 @@ fn scanGrayBlocks(heap: *const Heap, wl: *Worklist) GcError!void {
         if (h.color == .gray) {
             try scan(heap, wl, ref);
         }
+        start += h.len; // header() checked h.len <= top - start
+    }
+}
+
+/// Turns every block white again after a mark that stopped early
+/// (OutOfFuel), so the heap is as it was before the mark. One walk.
+pub fn unmark(heap: *Heap) GcError!void {
+    var start: u32 = 0;
+    while (start < heap.top) {
+        heap.work +%= 1;
+        // Can't overflow: see scanGrayBlocks.
+        const h = try header(heap, Ref.toRef(start + heap_mod.header_len));
+        h.color = .white;
         start += h.len; // header() checked h.len <= top - start
     }
 }

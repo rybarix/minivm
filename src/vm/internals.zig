@@ -1002,7 +1002,7 @@ pub const Vm = struct {
     /// would in a run, since a half-marked heap would free live objects.
     pub fn collect(vm: *Vm) RunError!void {
         if (vm.state != .ready and vm.state != .finished) return RunError.NotReady;
-        vm.collectNow() catch |err| {
+        vm.collectNow(@import("std").math.maxInt(u64)) catch |err| {
             vm.state = .trapped;
             vm.trap_ip = 0;
             return err;
@@ -1317,17 +1317,37 @@ pub const Vm = struct {
     /// Roots are `stack[0..sp]`: every frame's locals and operands. Handlers
     /// pop from a local OperandStack view and write `vm.sp` back only at the
     /// end, so the operands a handler popped are still roots while it runs.
-    fn collectNow(vm: *Vm) VmTrapError!void {
+    ///
+    /// Marking does at most `budget` work (plus one unit). Past it, the
+    /// collection turns every block white again and traps with OutOfFuel,
+    /// freeing nothing. Sweeping, or that unmarking, is one walk, O(blocks).
+    fn collectNow(vm: *Vm, budget: u64) VmTrapError!void {
         var wl = gc.Worklist.init(vm.gc_worklist);
+        wl.budget = budget;
         defer vm.heap.work +%= wl.work;
-        gc.markAll(&vm.heap, &.{ vm.stack[0..vm.sp], vm.pins }, &wl) catch return VmTrapError.IllegalRef;
+        gc.markAll(&vm.heap, &.{ vm.stack[0..vm.sp], vm.pins }, &wl) catch |err| switch (err) {
+            error.OutOfFuel => {
+                gc.unmark(&vm.heap) catch return VmTrapError.IllegalRef;
+                return VmTrapError.OutOfFuel;
+            },
+            error.IllegalRef => return VmTrapError.IllegalRef,
+        };
         gc.sweep(&vm.heap) catch return VmTrapError.IllegalRef;
         vm.gc_runs += 1;
     }
 
+    /// A collection the guest causes: marking can't cost more than the fuel
+    /// left after the heap work this instruction already did. Without the
+    /// limit, one mark can cost O(blocks^2) (see gc.zig), far beyond
+    /// the fuel that's charged for it after the instruction.
+    fn collectForGuest(vm: *Vm) VmTrapError!void {
+        const unpaid = vm.heap.work -% vm.heap_work_charged;
+        try vm.collectNow(vm.fuel -| unpaid);
+    }
+
     /// In stress mode, collects before an allocating instruction does its work.
     fn stressCollect(vm: *Vm) VmTrapError!void {
-        if (vm.gc_stress) try vm.collectNow();
+        if (vm.gc_stress) try vm.collectForGuest();
     }
 
     /// For a failed allocation: rethrows anything but HeapExhausted. For
@@ -1335,7 +1355,7 @@ pub const Vm = struct {
     /// the heap is full of live data and HeapExhausted reaches the guest.
     fn collectAfter(vm: *Vm, err: array.ArrayError) VmTrapError!void {
         if (err != error.HeapExhausted) return err;
-        try vm.collectNow();
+        try vm.collectForGuest();
     }
 
     /// Calls import `index`: a builtin or a host function. Its arguments are
@@ -1787,6 +1807,8 @@ pub const Vm = struct {
             }
             vm.fuel -= 1;
             vm.step() catch |err| {
+                // The work an instruction did before trapping is the guest's too.
+                vm.chargeHeapWork();
                 vm.state = .trapped;
                 vm.trap_ip = ip;
                 return err;
@@ -1799,8 +1821,10 @@ pub const Vm = struct {
     /// charged after the instruction that did it, like `chargeFuel`: if
     /// there wasn't enough fuel, it drops to 0 and the next instruction
     /// traps. So fuel bounds a run's work, give or take one instruction's
-    /// allocation and collection, which the heap's size bounds. Work the
-    /// host API does during a host call is the guest's too.
+    /// allocation and sweep, which the heap's size bounds. (Marking can't
+    /// overshoot: `collectForGuest` limits it to the fuel left.) Work the
+    /// host API does during a host call is the guest's too. A trapping
+    /// instruction's work is charged too, so `fuel` counts it.
     fn chargeHeapWork(vm: *Vm) void {
         const work = vm.heap.work -% vm.heap_work_charged;
         if (work == 0) return;
