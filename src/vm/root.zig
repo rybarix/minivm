@@ -2,6 +2,7 @@ pub const internals = @import("./internals.zig");
 pub const module = @import("./module.zig");
 pub const value = @import("./value.zig");
 pub const heap = @import("./heap.zig");
+pub const string = @import("./string.zig");
 pub const Vm = internals.Vm;
 
 test {
