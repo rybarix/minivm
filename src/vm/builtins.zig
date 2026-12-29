@@ -13,6 +13,9 @@
 //!   A ref the builtin made itself is not: after allocating it, a builtin
 //!   must not allocate again (no `array.push` past the capacity it asked for).
 //! - No recursion, and nothing on the native stack that grows with the input.
+//!   A builtin that needs a stack (deep equality) or must keep refs alive
+//!   across several allocations (split) uses `Scratch`: the guest stack
+//!   above the caller's operands, which the GC scans.
 //! - Bad arguments trap (TypeMismatch, ArithmeticError...). Builtins never
 //!   suspend.
 
@@ -44,6 +47,14 @@ pub const all = [_]Builtin{
     .{ .name = "std.string.from_int", .arity = 1, .return_count = 1, .func = stringFromInt },
     .{ .name = "std.map.keys", .arity = 1, .return_count = 1, .func = mapKeys },
     .{ .name = "std.map.values", .arity = 1, .return_count = 1, .func = mapValues },
+    .{ .name = "std.value.kind", .arity = 1, .return_count = 1, .func = valueKind },
+    .{ .name = "std.value.equal", .arity = 2, .return_count = 1, .func = valueEqual },
+    .{ .name = "std.math.to_float", .arity = 1, .return_count = 1, .func = mathToFloat },
+    .{ .name = "std.string.split", .arity = 2, .return_count = 1, .func = stringSplit },
+    .{ .name = "std.string.join", .arity = 2, .return_count = 1, .func = stringJoin },
+    .{ .name = "std.string.from_float", .arity = 1, .return_count = 1, .func = stringFromFloat },
+    .{ .name = "std.string.parse_int", .arity = 1, .return_count = 1, .func = stringParseInt },
+    .{ .name = "std.string.parse_float", .arity = 1, .return_count = 1, .func = stringParseFloat },
 };
 
 comptime {
@@ -210,6 +221,363 @@ fn mapToArray(vm: *Vm, arg: Value, comptime field: enum { key, value }) VmTrapEr
     }
     if (pushed != n) return VmTrapError.IllegalRef;
     return out;
+}
+
+/// `kind(v)`: 0 nil, 1 integer, 2 float, 3 boolean, 4 string, 5 array,
+/// 6 map, 7 closure, 8 cell.
+fn valueKind(_: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    results[0] = .{ .integer = switch (args[0]) {
+        .nil => 0,
+        .integer => 1,
+        .float => 2,
+        .boolean => 3,
+        .string => 4,
+        .array => 5,
+        .map => 6,
+        .closure => 7,
+        .cell => 8,
+    } };
+}
+
+/// `to_float(i)`: the float nearest to integer i. A float is returned as is.
+fn mathToFloat(_: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    results[0] = switch (args[0]) {
+        .integer => |i| .{ .float = @floatFromInt(i) },
+        .float => args[0],
+        else => return VmTrapError.TypeMismatch,
+    };
+}
+
+/// Values a builtin keeps on the guest stack above the caller's operands.
+/// The GC scans the stack up to `sp`, so they're roots, and the space is
+/// the guest's own: running out traps StackOverflow. Call `deinit` before
+/// returning, on every path.
+const Scratch = struct {
+    vm: *Vm,
+    base: usize,
+
+    fn init(vm: *Vm) Scratch {
+        return .{ .vm = vm, .base = vm.sp };
+    }
+
+    fn push(s: Scratch, v: Value) VmTrapError!void {
+        if (s.vm.sp >= s.vm.stack.len) return VmTrapError.StackOverflow;
+        s.vm.stack[s.vm.sp] = v;
+        s.vm.sp += 1;
+    }
+
+    /// The values pushed so far.
+    fn items(s: Scratch) []Value {
+        return s.vm.stack[s.base..s.vm.sp];
+    }
+
+    fn deinit(s: Scratch) void {
+        s.vm.sp = s.base;
+    }
+};
+
+/// `equal(a, b)`: structural equality. Arrays are equal when they have the
+/// same length and equal elements, maps when they have the same keys (by
+/// map key rules) with equal values, in any order. Numbers compare by
+/// value, so `1` equals `1.0`. Strings compare by content, closures and
+/// cells by identity, and an array or map always equals itself. Other
+/// values compare like `eq`. No recursion: nesting is tracked on the guest
+/// stack, so a value nested deeper than the free stack traps StackOverflow.
+/// Costs a fuel per pair of values compared, per byte of equal-length
+/// strings, per map entry walked, and the map lookups' own fuel.
+fn valueEqual(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const scratch = Scratch.init(vm);
+    defer scratch.deinit();
+    results[0] = .{ .boolean = try equalPair(vm, scratch, args[0], args[1]) };
+}
+
+/// Compares a and b, using `scratch` as a stack of containers in progress:
+/// three values each, the two containers and a cursor (array index or map
+/// cursor).
+fn equalPair(vm: *Vm, scratch: Scratch, a: Value, b: Value) VmTrapError!bool {
+    if (!try equalShallow(vm, scratch, a, b)) return false;
+    while (scratch.items().len > 0) {
+        const top = scratch.items()[scratch.items().len - 3 ..];
+        const cursor: u32 = @intCast(top[2].integer);
+        const pair: ?[2]Value = switch (top[0]) {
+            .array => |x| next: {
+                if (cursor == try array.len(&vm.heap, x)) break :next null;
+                top[2] = .{ .integer = cursor + 1 };
+                break :next .{ try array.get(&vm.heap, x, cursor), try array.get(&vm.heap, top[1].array, cursor) };
+            },
+            .map => |x| next: {
+                var c = cursor;
+                const entry = try map.next(&vm.heap, x, &c) orelse break :next null;
+                top[2] = .{ .integer = c };
+                const other = try map.get(&vm.heap, top[1].map, entry.key, .{ .fuel = &vm.fuel }) orelse return false;
+                break :next .{ entry.value, other };
+            },
+            else => return VmTrapError.IllegalRef,
+        };
+        if (pair) |p| {
+            if (!try equalShallow(vm, scratch, p[0], p[1])) return false;
+        } else {
+            vm.sp -= 3;
+        }
+    }
+    return true;
+}
+
+/// Compares a and b without looking inside containers: false if they
+/// differ, true if they're equal or are two containers that might be. The
+/// containers are pushed onto `scratch` for `equalPair` to walk.
+fn equalShallow(vm: *Vm, scratch: Scratch, a: Value, b: Value) VmTrapError!bool {
+    try vm.chargeWork(1);
+    switch (a) {
+        .integer => |x| return switch (b) {
+            .integer => |y| x == y,
+            .float => |y| intEqualsFloat(x, y),
+            else => false,
+        },
+        .float => |x| return switch (b) {
+            .integer => |y| intEqualsFloat(y, x),
+            .float => |y| x == y,
+            else => false,
+        },
+        .string => |x| {
+            const y = switch (b) {
+                .string => |y| y,
+                else => return false,
+            };
+            const sx = try string.bytes(&vm.heap, x);
+            const sy = try string.bytes(&vm.heap, y);
+            if (sx.len != sy.len) return false;
+            try vm.chargeWork(sx.len);
+            return std.mem.eql(u8, sx, sy);
+        },
+        .array => |x| {
+            const y = switch (b) {
+                .array => |y| y,
+                else => return false,
+            };
+            if (x.eql(y)) return true;
+            const n = try array.len(&vm.heap, x);
+            if (n != try array.len(&vm.heap, y)) return false;
+            if (n > 0) try pushContainer(scratch, a, b);
+            return true;
+        },
+        .map => |x| {
+            const y = switch (b) {
+                .map => |y| y,
+                else => return false,
+            };
+            if (x.eql(y)) return true;
+            const n = try map.len(&vm.heap, x);
+            if (n != try map.len(&vm.heap, y)) return false;
+            try vm.chargeWork(try map.walkLen(&vm.heap, x));
+            if (n > 0) try pushContainer(scratch, a, b);
+            return true;
+        },
+        else => return a.equal(b),
+    }
+}
+
+fn pushContainer(scratch: Scratch, a: Value, b: Value) VmTrapError!void {
+    try scratch.push(a);
+    try scratch.push(b);
+    try scratch.push(.{ .integer = 0 });
+}
+
+/// Exact: 2^53 + 1 doesn't equal the float 2^53.
+fn intEqualsFloat(i: i64, f: f64) bool {
+    // -2^63 <= f < 2^63, so the cast can't overflow.
+    if (!(f >= -0x1p63 and f < 0x1p63) or @trunc(f) != f) return false;
+    return @as(i64, @intFromFloat(f)) == i;
+}
+
+/// `split(s, sep)`: a new array of the pieces of s between occurrences of
+/// sep, left to right. `split("a,b,", ",")` is `["a", "b", ""]`. An empty
+/// sep splits s into its code points, and `split("", "")` is `[]`. Costs a
+/// fuel per byte compared while searching (twice: once to count the
+/// pieces), and a fuel per piece and per byte copied.
+fn stringSplit(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const source = try stringArg(args[0]);
+    const sep_ref = try stringArg(args[1]);
+    const text = try string.bytes(&vm.heap, source);
+    const sep = try string.bytes(&vm.heap, sep_ref);
+    const ascii = try string.isAscii(&vm.heap, source);
+
+    const count: u32 = if (sep.len == 0) try string.len(&vm.heap, source) else count: {
+        var n: u32 = 1;
+        var at: usize = 0;
+        while (try findFrom(vm, text, sep, at)) |found| : (n += 1) at = found + sep.len;
+        break :count n;
+    };
+
+    const scratch = Scratch.init(vm);
+    defer scratch.deinit();
+    // May collect: s and sep are arguments, still on the stack.
+    const out = try vm.allocArray(count);
+    // Rooted while the pieces are allocated.
+    try scratch.push(.{ .array = out });
+
+    var start: usize = 0;
+    for (0..count) |_| {
+        // Read again after each allocation (`bytesAfterAlloc` checks).
+        const now = try string.bytes(&vm.heap, source);
+        if (now.len != text.len) return VmTrapError.IllegalRef;
+        const end: usize = if (sep.len == 0)
+            start + (std.unicode.utf8ByteSequenceLength(now[start]) catch return VmTrapError.IllegalRef)
+        else
+            (try findFrom(vm, now, try string.bytes(&vm.heap, sep_ref), start)) orelse now.len;
+        if (end > now.len) return VmTrapError.IllegalRef;
+        const piece = now[start..end];
+        try vm.chargeWork(1 + piece.len);
+        const cp: u32 = if (ascii) @intCast(piece.len) else string.countCodepoints(piece);
+        const ref = try vm.allocString(@intCast(piece.len), cp);
+        const src = try string.bytesAfterAlloc(&vm.heap, source, text.len, ref);
+        @memmove(try string.bytesMut(&vm.heap, ref), src[start..end]);
+        // Capacity is `count`: this push never allocates.
+        try array.push(&vm.heap, out, .{ .string = ref });
+        start = end + sep.len;
+    }
+    results[0] = .{ .array = out };
+}
+
+/// The byte offset of the first `needle` in `haystack` at or after `from`,
+/// or null. `needle` isn't empty. Costs like `index_of`: a fuel per
+/// position tried plus the bytes that matched there.
+fn findFrom(vm: *Vm, haystack: []const u8, needle: []const u8, from: usize) VmTrapError!?usize {
+    if (from > haystack.len or needle.len > haystack.len - from) return null;
+    for (from..haystack.len - needle.len + 1) |at| {
+        var matched: usize = 0;
+        while (matched < needle.len and haystack[at + matched] == needle[matched]) {
+            matched += 1;
+        }
+        try vm.chargeWork(1 + matched);
+        if (matched == needle.len) return at;
+    }
+    return null;
+}
+
+/// `join(xs, sep)`: one new string, the strings in array xs with sep
+/// between them. A non-string element traps TypeMismatch. Costs a fuel per
+/// element and per byte of the result.
+fn stringJoin(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const list = switch (args[0]) {
+        .array => |r| r,
+        else => return VmTrapError.TypeMismatch,
+    };
+    const sep_ref = try stringArg(args[1]);
+    const n = try array.len(&vm.heap, list);
+    try vm.chargeWork(n);
+    const sep_bytes: u64 = (try string.bytes(&vm.heap, sep_ref)).len;
+    const sep_cps: u64 = try string.len(&vm.heap, sep_ref);
+    var bytes: u64 = if (n > 0) sep_bytes * (n - 1) else 0;
+    var cps: u64 = if (n > 0) sep_cps * (n - 1) else 0;
+    for (0..n) |i| {
+        const item = try stringArg(try array.get(&vm.heap, list, @intCast(i)));
+        bytes += (try string.bytes(&vm.heap, item)).len;
+        cps += try string.len(&vm.heap, item);
+    }
+    if (bytes > string.max_bytes) return VmTrapError.HeapExhausted;
+    try vm.chargeWork(bytes);
+
+    // May collect: xs and sep are arguments, so they and the strings in xs
+    // stay alive. One allocation, then only copying.
+    const out = try vm.allocString(@intCast(bytes), @intCast(cps));
+    const dest = try string.bytesMut(&vm.heap, out);
+    var at: usize = 0;
+    for (0..n) |i| {
+        if (i > 0) at = try copyInto(&vm.heap, dest, at, sep_ref, out);
+        at = try copyInto(&vm.heap, dest, at, try stringArg(try array.get(&vm.heap, list, @intCast(i))), out);
+    }
+    if (at != dest.len) return VmTrapError.IllegalRef;
+    results[0] = .{ .string = out };
+}
+
+/// Copies string `ref` into `dest` at `at`, returns the new end. The
+/// array could only have changed through a VM bug: IllegalRef then.
+fn copyInto(heap: *const @import("./heap.zig").Heap, dest: []u8, at: usize, ref: @import("./heap.zig").Ref, out: @import("./heap.zig").Ref) VmTrapError!usize {
+    if (ref.eql(out)) return VmTrapError.IllegalRef;
+    const src = try string.bytes(heap, ref);
+    if (src.len > dest.len - at) return VmTrapError.IllegalRef;
+    @memmove(dest[at..][0..src.len], src);
+    return at + src.len;
+}
+
+/// `from_float(f)`: the shortest decimal text that reads back as f, like
+/// JavaScript's `String(f)`: `7` for 7.0, `0.1`, `1e+21`, `NaN`,
+/// `Infinity`, `-Infinity`. `-0` is `0`.
+fn stringFromFloat(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const f = switch (args[0]) {
+        .float => |f| f,
+        else => return VmTrapError.TypeMismatch,
+    };
+    var buf: [64]u8 = undefined;
+    const text = formatFloat(&buf, f);
+    const out = try vm.allocString(@intCast(text.len), @intCast(text.len));
+    @memcpy(try string.bytesMut(&vm.heap, out), text);
+    results[0] = .{ .string = out };
+}
+
+fn formatFloat(buf: *[64]u8, f: f64) []const u8 {
+    if (std.math.isNan(f)) return "NaN";
+    if (std.math.isInf(f)) return if (f > 0) "Infinity" else "-Infinity";
+    if (f == 0) return "0";
+    const a = @abs(f);
+    // Plain decimal in JavaScript's range, exponent form outside it.
+    if (a >= 1e-6 and a < 1e21) return std.fmt.bufPrint(buf, "{d}", .{f}) catch unreachable;
+    const text = std.fmt.bufPrint(buf, "{e}", .{f}) catch unreachable;
+    // Zig writes `1e21` and `1e-7`. JavaScript writes `1e+21`.
+    const e = std.mem.indexOfScalar(u8, text, 'e') orelse return text;
+    if (text[e + 1] == '-') return text;
+    std.mem.copyBackwards(u8, buf[e + 2 .. text.len + 1], buf[e + 1 .. text.len]);
+    buf[e + 1] = '+';
+    return buf[0 .. text.len + 1];
+}
+
+/// `parse_int(s)`: the integer written in s in decimal, with an optional
+/// `+` or `-`, nothing else (no spaces, no `_`). nil if s isn't one or
+/// doesn't fit in 64 bits. Costs a fuel per byte.
+fn stringParseInt(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const text = try string.bytes(&vm.heap, try stringArg(args[0]));
+    try vm.chargeWork(text.len);
+    const digits = if (text.len > 0 and (text[0] == '+' or text[0] == '-')) text[1..] else text;
+    if (digits.len == 0) return;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return;
+    // Parsed first: `catch return` inside the initializer would leave
+    // results[0] tagged integer with an undefined payload.
+    const i = std.fmt.parseInt(i64, text, 10) catch return;
+    results[0] = .{ .integer = i };
+}
+
+/// `parse_float(s)`: the float written in s, nil if it isn't one. Accepts
+/// an optional sign, digits with an optional `.` (at least one digit on
+/// some side), and an optional exponent: `1`, `-2.5`, `.5`, `3.`, `1e-3`.
+/// Nothing else (no spaces, `_`, hex, `inf` or `nan`). Costs a fuel per
+/// byte.
+fn stringParseFloat(vm: *Vm, args: []const Value, results: []Value) VmTrapError!void {
+    const text = try string.bytes(&vm.heap, try stringArg(args[0]));
+    try vm.chargeWork(text.len);
+    if (!isDecimalFloat(text)) return;
+    const f = std.fmt.parseFloat(f64, text) catch return;
+    results[0] = .{ .float = f };
+}
+
+fn isDecimalFloat(text: []const u8) bool {
+    var i: usize = 0;
+    if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+    var digits: usize = 0;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) digits += 1;
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) digits += 1;
+    }
+    if (digits == 0) return false;
+    if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
+        i += 1;
+        if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+        if (i == exp_start) return false;
+    }
+    return i == text.len;
 }
 
 fn stringArg(v: Value) VmTrapError!@import("./heap.zig").Ref {

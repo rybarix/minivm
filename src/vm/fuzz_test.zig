@@ -187,6 +187,14 @@ fn builtinArgs(name: []const u8) []const Kind {
         .{ "std.string.from_int", &[_]Kind{.int} },
         .{ "std.map.keys", &[_]Kind{.map} },
         .{ "std.map.values", &[_]Kind{.map} },
+        .{ "std.value.kind", &[_]Kind{.any} },
+        .{ "std.value.equal", &[_]Kind{ .any, .any } },
+        .{ "std.math.to_float", &[_]Kind{.int} },
+        .{ "std.string.split", &[_]Kind{ .str, .str } },
+        .{ "std.string.join", &[_]Kind{ .arr, .str } },
+        .{ "std.string.from_float", &[_]Kind{.float} },
+        .{ "std.string.parse_int", &[_]Kind{.str} },
+        .{ "std.string.parse_float", &[_]Kind{.str} },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, entry[0], name)) return entry[1];
@@ -198,7 +206,12 @@ fn builtinResult(name: []const u8) Kind {
     if (std.mem.startsWith(u8, name, "std.string.slice") or std.mem.eql(u8, name, "std.string.from_int")) return .str;
     if (std.mem.eql(u8, name, "std.string.index_of") or std.mem.eql(u8, name, "std.math.abs")) return .int;
     if (std.mem.eql(u8, name, "std.fuzz")) return .nil;
-    return .arr; // slices of arrays, keys, values
+    if (std.mem.eql(u8, name, "std.value.kind")) return .int;
+    if (std.mem.eql(u8, name, "std.value.equal")) return .boolean;
+    if (std.mem.eql(u8, name, "std.math.to_float")) return .float;
+    if (std.mem.eql(u8, name, "std.string.join") or std.mem.eql(u8, name, "std.string.from_float")) return .str;
+    if (std.mem.startsWith(u8, name, "std.string.parse_")) return .any;
+    return .arr; // slices of arrays, keys, values, split
 }
 
 /// A random program, mostly well-formed: each function body is code whose
